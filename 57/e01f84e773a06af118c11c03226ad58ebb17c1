@@ -1,0 +1,61 @@
+packages/agy/src/response.ts
+  s_751b8ac28f0912::t_b04c130d46f7f8 1
+  s_751b8ac28f0912::t_2168e163895b74 653
+packages/opencode-zen/src/convert.ts
+  s_751b8ac28f0912::t_6db929e5dc9222 94,96-103
+  s_751b8ac28f0912::t_b9b73445d32a20 7
+  s_751b8ac28f0912::t_32dfbb418ba070 52-60
+  s_751b8ac28f0912::t_98e4068b0c51ba 95
+docs/exec-plans/active/undeclared-tool-continuation.md
+  s_751b8ac28f0912::t_7c8778c46396d9 1-50
+  s_751b8ac28f0912::t_22fdb811a3d1dc 51-52
+test/llm-bridge-boundaries.test.ts
+  s_751b8ac28f0912::t_606335e21fdd32 39
+  s_751b8ac28f0912::t_e1e1c75c3a21e4 8-9
+packages/codebuddy/src/response.ts
+  s_751b8ac28f0912::t_2402c1c31704f7 1,21-28,51-60
+test/opencode-zen-continuation.test.ts
+  s_751b8ac28f0912::t_95bd86bad6ae56 1-159
+packages/codebuddy/src/index.ts
+  s_751b8ac28f0912::t_03b3f06290801f 362-377
+docs/histories/2026-11/20261117-1720-undeclared-tool-continuation.md
+  s_751b8ac28f0912::t_516cf1615f0627 1-62
+packages/llm-bridge/src/output.ts
+  s_751b8ac28f0912::t_3a97d84859ff3f 450
+packages/llm-bridge/src/index.ts
+  s_751b8ac28f0912::t_0f68c1b1ee11e3 44,53-54
+  s_751b8ac28f0912::t_0cce78fe1d1fed 55
+packages/opencode-zen/src/index.ts
+  s_751b8ac28f0912::t_24197f7f09e62d 1107
+  s_751b8ac28f0912::t_3ac613f626ef41 972
+  s_751b8ac28f0912::t_3438f150215c05 788-804,926-942,1061-1077
+  s_751b8ac28f0912::t_8cfce5b6b53510 625,635-653
+  s_751b8ac28f0912::t_b7b2627ab50005 678
+  s_751b8ac28f0912::t_2e268bd214ad08 822
+  s_751b8ac28f0912::t_6814eecabebf3c 837
+packages/llm-bridge/src/continuation.ts
+  s_751b8ac28f0912::t_556efd594ba47e 1-213
+  s_751b8ac28f0912::t_e9be9f590bba51 214-216
+packages/qoder/src/index.ts
+  s_751b8ac28f0912::t_ef2c75c843c9c7 279-294
+test/llm-bridge-continuation.test.ts
+  s_751b8ac28f0912::t_5db0178241c5ee 79
+  s_751b8ac28f0912::t_aea459508f4392 82-83
+  s_751b8ac28f0912::t_b59f64c2e76f24 1-78,80-81,84-238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "57e01f84e773a06af118c11c03226ad58ebb17c1",
+  "prompts": {},
+  "sessions": {
+    "s_751b8ac28f0912": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_cebc45c6-4471-4f87-a184-db78116a3663",
+        "model": "GLM-5.3"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    }
+  }
+}
