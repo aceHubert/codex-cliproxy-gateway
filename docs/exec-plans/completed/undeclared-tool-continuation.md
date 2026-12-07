@@ -1,5 +1,9 @@
 # 未声明工具调用的纠错续轮
 
+状态：已完成（2026-11-17 桥接驱动器与四插件接入，同日补接 zcode 与 agy 驱动器级续轮；
+2026-12-07 归档，归档时的验证结果见「归档补记」）
+创建日期：2026-11-17
+
 ## 目标
 
 上游模型整轮只产出无法映射回已声明工具的调用时，网关不再以一行文字公告终结该轮，而是在同轮内把被吞调用作为纠错工具结果回填上游并有限重发，让模型改用已声明工具或给出正文回答；现有「吞调用 + 公告 + stop」行为降级为重试耗尽后的兜底。
@@ -44,6 +48,21 @@
 - [x] zcode 接入验收（补充遗漏的第五个插件）：复用 startLeg 续腿机制，把视觉续跑的 nextUpstream 提为共享 resumeUpstream（逐次重签），未声明调用经吸收块缓冲后在 message_stop 裁决纠错续腿或统一公告降级；opencode-zen 同协议字节透传路径不在覆盖范围（透传契约，见决策记录）。
 - [x] agy 驱动器级续轮接入（原列技术债，提前做掉）：帧驱动器内实现同款裁决——被吞调用（含原 thoughtSignature）缓冲、轮末整腿全吞时回放 functionCall/functionResponse、换 requestId 保留 sessionId、toolConfig ANY 翻 AUTO，经 streamInfer 重发；原生搜索模式下不叠加（search-loop 拥有续轮语义）。
 - [x] 全量验证：`bun run check`（zcode 补接入后 1448 通过；agy 接入后其定向 148 用例通过，全量绿等并行工作合入后复跑）。
+
+## 归档补记
+
+- 2026-12-07：计划从 `active/` 移入 `completed/`；未覆盖的边界（opencode-zen 同协议字节透传
+  路径、agy 原生搜索模式下不叠加续轮）登记到 `docs/exec-plans/tech-debt-tracker.md`。
+- 归档时的验证（在 `fix/undeclared-tool-continuation` 分支上，含其后合入的按地域账号选择）：
+  `bun run check` 全量通过——lint、包边界、构建、九个 workspace 类型检查、1480 个测试 0 失败；
+  `CODEX_CLIPROXY_SKIP_TESTS=1 bun run release:check`（PR 的 CI 口径）通过。
+- 归档时顺带修正三处用例：
+  - `test/realtime.test.ts` 的 `catalogWithCacheFallback` 用例按 `GatewayPlugin` / `ModelEntry`
+    契约补齐类型（此前 `tsc` 报 4 个错误）。
+  - `test/codebuddy-model-sync.test.ts` 的期望值跟上「目录三个出口统一去重」：同地域 cli/work
+    的同名模型在目录出口合并，两族各自的 profile 缓存仍各存一份。
+  - `test/plugin-search-routing.test.ts` 的压缩请求体断言改为按字节内容比较（运行时返回
+    `Buffer` 时原型不同导致 `deepEqual` 失败，主干上同样复现）。
 
 ## 决策记录
 

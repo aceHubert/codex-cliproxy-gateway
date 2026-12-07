@@ -26,6 +26,7 @@ import { startTestGateway } from "./gateway-start-fixture.ts";
 import test from "./host-test.ts";
 import { routingPluginFamily } from "./plugin-routing-fixture.ts";
 import type { TestContext } from "node:test";
+import type { PluginRegistry } from "@agent-proxy/plugin-api";
 import type { GatewayConfig, ProcessLogTarget } from "../apps/gateway/src/types.ts";
 
 function config(officialBaseUrl: string): GatewayConfig {
@@ -1695,12 +1696,13 @@ test("shortenOverloadRetrySseBody 逐行改写流内错误并跨 chunk 断行", 
 
 
 test("catalogWithCacheFallback 超时后回退插件本地缓存", async () => {
+  // 被测函数只读插件的 getCatalog：其余契约成员用类型断言补齐，不构造完整插件。
   const registry = {
     plugins: [
-      { getCatalog: () => Promise.resolve({ models: [{ id: "cached-a" }, { id: "cached-b" }] }) },
+      { getCatalog: () => Promise.resolve({ models: [{ slug: "cached-a" }, { slug: "cached-b" }] }) },
       { getCatalog: () => ({ models: [] }) },
     ],
-  };
+  } as unknown as Pick<PluginRegistry, "plugins">;
   // 实时目录永远不返回（模拟网络挂起）：50ms 超时后必须拿到缓存目录。
   const hung = catalogWithCacheFallback(
     registry, undefined, "/v1",
@@ -1709,11 +1711,11 @@ test("catalogWithCacheFallback 超时后回退插件本地缓存", async () => {
   const started = Date.now();
   const catalog = await hung;
   assert.ok(Date.now() - started < 2000);
-  assert.deepEqual(catalog.models.map((m: { id: string }) => m.id), ["cached-a", "cached-b"]);
+  assert.deepEqual(catalog.models.map((model) => model.slug), ["cached-a", "cached-b"]);
   // 正常路径：实时目录成功时直接用，不碰缓存。
   const fresh = await catalogWithCacheFallback(
     registry, undefined, "/v1",
-    () => Promise.resolve({ models: [{ id: "live" }] }), 50,
+    () => Promise.resolve({ models: [{ slug: "live" }] }), 50,
   );
-  assert.deepEqual(fresh.models.map((m: { id: string }) => m.id), ["live"]);
+  assert.deepEqual(fresh.models.map((model) => model.slug), ["live"]);
 });
