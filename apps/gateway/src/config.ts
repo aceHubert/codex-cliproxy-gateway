@@ -33,6 +33,10 @@ interface JsonSchema {
   format?: "uri";
   uniqueItems?: boolean;
   enum?: (string | number)[];
+  /** 联合类型：值满足任一分支即合法（如 codebuddyAccount 的字符串 | 按地域对象）。 */
+  anyOf?: JsonSchema[];
+  /** 为 false 时拒绝 properties 之外的键。 */
+  additionalProperties?: boolean;
 }
 
 const CONFIG_SCHEMA = JSON.parse(fs.readFileSync(
@@ -138,6 +142,26 @@ function matchesType(value: unknown, type: NonNullable<JsonSchema["type"]>): boo
 }
 
 function validate(value: unknown, schema: JsonSchema, location: string, warnings: string[]): void {
+  if (schema.anyOf) {
+    // 只在与值的类型相符的分支里找具体原因：字符串写错格式时报该分支的格式告警，
+    // 类型整体不符（如数字）时直接说明可接受的类型。
+    const typed = schema.anyOf.filter((candidate) => candidate.type === undefined || matchesType(value, candidate.type));
+    const failures = typed.map((candidate) => {
+      const branch: string[] = [];
+      validate(value, candidate, location, branch);
+      return branch;
+    });
+    if (typed.length === 0) {
+      const names = [...new Set(schema.anyOf.map((candidate) => candidate.type ?? "any"))];
+      warnings.push(`${location} should be ${names.join(" or ")}`);
+      return;
+    }
+    if (!failures.some((branch) => branch.length === 0)) {
+      warnings.push(...failures[0]!);
+      return;
+    }
+    return;
+  }
   if (schema.type && !matchesType(value, schema.type)) {
     warnings.push(`${location} should be ${schema.type}`);
     return;
@@ -152,6 +176,11 @@ function validate(value: unknown, schema: JsonSchema, location: string, warnings
     }
     for (const [key, childSchema] of Object.entries(schema.properties ?? {})) {
       if (Object.hasOwn(value, key)) validate(value[key], childSchema, `${location}.${key}`, warnings);
+    }
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(value)) {
+        if (!Object.hasOwn(schema.properties ?? {}, key)) warnings.push(`${location}.${key} is not a supported field`);
+      }
     }
   }
   if (Array.isArray(value)) {

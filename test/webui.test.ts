@@ -509,7 +509,7 @@ test("GET /ui/api/config 的 provider 探测支持 agy 钥匙串且不回显凭�
   }
 });
 
-test("GET /ui/api/config 的 CodeBuddy 账号标签随 codebuddyAccount 实时解析", async () => {
+test("GET /ui/api/config 的 CodeBuddy 账号按地域实时解析：各地域的生效选择与 auto 命中的登录", async () => {
   const fixture = await makeFixture();
   const { paths, config, home, uiHtmlPath } = fixture;
   const authDir = path.join(home, "auth");
@@ -530,47 +530,57 @@ test("GET /ui/api/config 的 CodeBuddy 账号标签随 codebuddyAccount 实时�
   writeLogin("stale-intl.info", "IntlUser", "www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot", 1_000, "intl@example.com");
   const handler = (request: Request) =>
     handleWebUiRequest(request, config, { paths, uiHtmlPath, providerDeps: { codebuddyAuthDir: authDir } }, config.port);
+  type Region = "cn" | "intl";
   type AccountPayload = {
-    editable: { codebuddyAccount: string };
+    editable: { codebuddyAccount: Record<Region, string> };
     detected: {
       codebuddyAccountLabel: string | null;
-      codebuddyAccounts?: Array<{ value: string; uid: string; file: string; label: string; broken: boolean; autoResolved: boolean }>;
+      codebuddyAccounts?: Array<{ value: string; uid: string; file: string; label: string; broken: boolean; region?: Region; autoResolved: boolean }>;
     };
   };
+  const get = async () => await (await handler(authedRequest("/ui/api/config"))).json() as AccountPayload;
   try {
-    // 未设置（auto 语义）：解析最近刷新的登录，不落配置。
+    // 未设置（auto 语义）：两地均 auto；标签取各地域命中里最近刷新的登录，不落配置。
     const autoText = await (await handler(authedRequest("/ui/api/config"))).text();
     assert.ok(!autoText.includes(jwt("https://www.codebuddy.cn/auth/realms/copilot")), "账号列表不得包含 accessToken");
     let payload = JSON.parse(autoText) as AccountPayload;
     assert.equal(payload.detected.codebuddyAccountLabel, "CnUser / cn");
-    // 账号下拉数据：配置值规范化为 "auto"；列表按文件名排序并携带账号 uid（选择
-    // 控件的值），auto 命中的登录（最近刷新）标 autoResolved 供前端折叠进 auto 项。
-    assert.equal(payload.editable.codebuddyAccount, "auto");
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "auto", intl: "auto" });
+    // 账号下拉数据：列表按文件名排序并携带账号 uid（选择控件的值）与所属地域；每个地域
+    // 各自标注 auto 命中的登录（该地域最近刷新的那份），供前端折叠进该地域的 auto 项。
     assert.deepEqual(payload.detected.codebuddyAccounts, [
-      { value: "cn-cli:uid-CnUser", uid: "uid-CnUser", file: "fresh-cn.info", label: "CnUser / cn", broken: false, autoResolved: true },
-      { value: "intl-cli:uid-IntlUser", uid: "uid-IntlUser", file: "stale-intl.info", label: "IntlUser <intl@example.com> / intl", broken: false, autoResolved: false },
+      { value: "cn-cli:uid-CnUser", uid: "uid-CnUser", file: "fresh-cn.info", label: "CnUser / cn", broken: false, region: "cn", autoResolved: true },
+      { value: "intl-cli:uid-IntlUser", uid: "uid-IntlUser", file: "stale-intl.info", label: "IntlUser <intl@example.com> / intl", broken: false, region: "intl", autoResolved: true },
     ]);
-    // 历史 .info 文件名锁定值：标签按同账号解析，规范值换算为 profile 作用域账号值。
-    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "stale-intl.info" }, null, 2));
-    payload = await (await handler(authedRequest("/ui/api/config"))).json() as AccountPayload;
-    assert.equal(payload.detected.codebuddyAccountLabel, "IntlUser <intl@example.com> / intl");
-    assert.equal(payload.editable.codebuddyAccount, "intl-cli:uid-IntlUser");
-    // 锁定账号不存在：标签回落 auto 真实命中的账号；规范值保留原值，前端用占位项
-    // 展示并可切走。
-    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "gone.info" }, null, 2));
-    payload = await (await handler(authedRequest("/ui/api/config"))).json() as AccountPayload;
+    // 按地域对象：只锁定国际地域，国内未配置即 auto → 两个下拉各拿自己的生效值；
+    // 标签取两地命中里最近刷新的一份（国内 auto 命中的 CnUser）。
+    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: { intl: "intl-cli:uid-IntlUser" } }, null, 2));
+    payload = await get();
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "auto", intl: "intl-cli:uid-IntlUser" });
     assert.equal(payload.detected.codebuddyAccountLabel, "CnUser / cn");
-    assert.equal(payload.editable.codebuddyAccount, "gone.info");
+    // 历史 .info 文件名单值锁定：归位到账号所属的国际地域并换算为 profile 作用域账号值，
+    // 未配置的国内地域为 auto；标签仍是该锁定账号的登录（历史单值语义不变）。
+    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "stale-intl.info" }, null, 2));
+    payload = await get();
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "auto", intl: "intl-cli:uid-IntlUser" });
+    assert.equal(payload.detected.codebuddyAccountLabel, "IntlUser <intl@example.com> / intl");
+    // 对象里锁定账号不存在：该地域保留原值（前端用占位项展示并可切走）；标签回落另一
+    // 地域 auto 真实命中的账号。
+    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: { cn: "auto", intl: "gone.info" } }, null, 2));
+    payload = await get();
+    assert.equal(payload.detected.codebuddyAccountLabel, "CnUser / cn");
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "auto", intl: "gone.info" });
     // 锁定文件存在但持续损坏：显示诊断标签（网关直读同样报错），不是「未选择」也不是 fallback 账号。
     fs.writeFileSync(path.join(authDir, "broken-locked.info"), "{ not json");
-    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "broken-locked.info" }, null, 2));
-    payload = await (await handler(authedRequest("/ui/api/config"))).json() as AccountPayload;
+    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: { intl: "broken-locked.info" } }, null, 2));
+    payload = await get();
     assert.equal(payload.detected.codebuddyAccountLabel, "broken-locked.info（凭据无法读取）");
-    // 损坏登录在下拉里保留条目（uid 为空、值为文件名、标签含原因）但标记不可选。
-    assert.deepEqual(payload.detected.codebuddyAccounts?.map((entry) => [entry.uid, entry.value, entry.broken, entry.autoResolved]), [
-      ["", "broken-locked.info", true, false],
-      ["uid-CnUser", "cn-cli:uid-CnUser", false, true],
-      ["uid-IntlUser", "intl-cli:uid-IntlUser", false, false],
+    // 损坏登录在下拉里保留条目（uid 为空、值为文件名、标签含原因）但标记不可选，且判定
+    // 不出地域；有效登录各自标出所属地域与该地域的 auto 命中。
+    assert.deepEqual(payload.detected.codebuddyAccounts?.map((entry) => [entry.uid, entry.value, entry.region, entry.broken, entry.autoResolved]), [
+      ["", "broken-locked.info", undefined, true, false],
+      ["uid-CnUser", "cn-cli:uid-CnUser", "cn", false, true],
+      ["uid-IntlUser", "intl-cli:uid-IntlUser", "intl", false, true],
     ]);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -634,7 +644,7 @@ test("POST /ui/api/config marks pendingRestart and schedules a restart when the 
   }
 });
 
-test("GET /ui/api/config 锁定值规范化为账号 uid：旧快照直接映射，列表外保留原值", async () => {
+test("GET /ui/api/config 账号值规范化：历史单值归入账号所属地域，对象里的列表外取值留在原地域", async () => {
   const fixture = await makeFixture();
   const { paths, config, home, uiHtmlPath } = fixture;
   const authDir = path.join(home, "auth");
@@ -657,40 +667,54 @@ test("GET /ui/api/config 锁定值规范化为账号 uid：旧快照直接映射
   const handler = (request: Request) =>
     handleWebUiRequest(request, config, { paths, uiHtmlPath, providerDeps: { codebuddyAuthDir: authDir } }, config.port);
   type Payload = {
-    editable: { codebuddyAccount: string };
+    editable: { codebuddyAccount: Record<"cn" | "intl", string> };
     detected: {
       codebuddyAccountLabel: string | null;
-      codebuddyAccounts?: Array<{ value: string; uid: string; file: string }>;
+      codebuddyAccounts?: Array<{ value: string; uid: string; file: string; region?: "cn" | "intl" }>;
     };
   };
+  const get = async () => await (await handler(authedRequest("/ui/api/config"))).json() as Payload;
+  const configure = (codebuddyAccount: unknown) =>
+    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount }, null, 2));
   try {
-    // auto/未锁定：规范值 "auto"；去重后列表只剩最新快照（条目携带选择值与 uid）。
-    let payload = await (await handler(authedRequest("/ui/api/config"))).json() as Payload;
-    assert.equal(payload.editable.codebuddyAccount, "auto");
-    assert.deepEqual(payload.detected.codebuddyAccounts?.map((entry) => [entry.value, entry.file]), [["cn-cli:uid-snap", "new-snap.info"]]);
-    // 历史 .info 锁定旧快照（被列表归并）：规范值直接替换为 profile 作用域账号值
-    // ——锁定语义即「该账号该地域的最新登录」，无需用户纠正旧文件名。
-    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "old-snap.info" }, null, 2));
-    payload = await (await handler(authedRequest("/ui/api/config"))).json() as Payload;
-    assert.equal(payload.editable.codebuddyAccount, "cn-cli:uid-snap");
+    // auto/未锁定：两地均 "auto"；去重后列表只剩最新快照（条目携带选择值、uid 与地域）。
+    let payload = await get();
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "auto", intl: "auto" });
+    assert.deepEqual(payload.detected.codebuddyAccounts?.map((entry) => [entry.value, entry.file, entry.region]), [["cn-cli:uid-snap", "new-snap.info", "cn"]]);
+    // 历史 .info 锁定旧快照（被列表归并）：归入账号所属的国内地域，规范值直接替换为
+    // profile 作用域账号值——锁定语义即「该账号该地域的最新登录」，无需用户纠正旧文件名；
+    // 未配置的国际地域为 auto。
+    configure("old-snap.info");
+    payload = await get();
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "cn-cli:uid-snap", intl: "auto" });
     assert.equal(payload.detected.codebuddyAccountLabel, "SnapUser / cn");
-    // 裸 uid 锁定：规范化为当前命中行的 profile 作用域值；同账号再出新快照后值不变。
-    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "uid-snap" }, null, 2));
-    payload = await (await handler(authedRequest("/ui/api/config"))).json() as Payload;
-    assert.equal(payload.editable.codebuddyAccount, "cn-cli:uid-snap");
-    // 登录列表外的值（文件名或 uid 均无命中）：保留原值，前端按占位提示；运行期回退 auto。
-    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "gone.info" }, null, 2));
-    payload = await (await handler(authedRequest("/ui/api/config"))).json() as Payload;
-    assert.equal(payload.editable.codebuddyAccount, "gone.info");
-    fs.writeFileSync(paths.gatewayConfig, JSON.stringify({ ...config, codebuddyAccount: "uid-gone" }, null, 2));
-    payload = await (await handler(authedRequest("/ui/api/config"))).json() as Payload;
-    assert.equal(payload.editable.codebuddyAccount, "uid-gone");
+    // 历史裸 uid 锁定：规范化为当前命中行的 profile 作用域值并归入其地域；同账号再出新
+    // 快照后值不变。
+    configure("uid-snap");
+    payload = await get();
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "cn-cli:uid-snap", intl: "auto" });
+    // 按地域对象里的列表外取值（文件名或账号均无命中）：留在原地域并保留原值，前端按
+    // 占位提示；运行期该地域回退 auto，另一地域的锁定不受影响。
+    configure({ cn: "cn-cli:uid-snap", intl: "gone.info" });
+    payload = await get();
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "cn-cli:uid-snap", intl: "gone.info" });
+    configure({ intl: "intl-cli:uid-gone" });
+    payload = await get();
+    assert.deepEqual(payload.editable.codebuddyAccount, { cn: "auto", intl: "intl-cli:uid-gone" });
+    // 历史单值指向不存在的账号（文件名或裸 uid）：无法判定归属地域，两地按 auto 展示
+    // （运行期同样告警并回落 auto）；GET 只读，配置里的原值不动，账号重新登录后恢复锁定并归位。
+    for (const legacy of ["gone.info", "uid-gone"]) {
+      configure(legacy);
+      payload = await get();
+      assert.deepEqual(payload.editable.codebuddyAccount, { cn: "auto", intl: "auto" }, legacy);
+      assert.equal((JSON.parse(fs.readFileSync(paths.gatewayConfig, "utf8")) as { codebuddyAccount?: unknown }).codebuddyAccount, legacy);
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-test("POST /ui/api/config 切换 CodeBuddy 账号写盘并失效模型缓存", async () => {
+test("POST /ui/api/config 按地域切换 CodeBuddy 账号：只改提交的地域，写盘并失效模型缓存", async () => {
   const calls: string[] = [];
   // 认证目录在拿到临时 home 后再填（providerDeps 按请求时求值，允许延后赋值）。
   const codebuddyAuth = { dir: "" };
@@ -709,63 +733,91 @@ test("POST /ui/api/config 切换 CodeBuddy 账号写盘并失效模型缓存", a
     },
   });
   try {
-    // 提交校验按登录列表拒绝列表外取值：fixture 里放一个 uid-Alpha 登录。
+    // 认证目录：国内 Gamma 一份，国际 Alpha 与更近刷新的 Beta。
     const authDir = path.join(home, "auth");
     fs.mkdirSync(authDir, { recursive: true });
-    fs.writeFileSync(path.join(authDir, "alpha.info"), JSON.stringify({
-      account: { uid: "uid-Alpha", nickname: "Alpha", enterpriseId: "" },
-      auth: {
-        accessToken: jwt("https://www.codebuddy.ai/auth/realms/copilot"),
-        refreshToken: jwt("https://refresh.example/auth/realms/x"),
-        domain: "www.codebuddy.ai",
-        expiresAt: Date.now() + 90 * 24 * 3600 * 1000,
-        lastRefreshTime: 1_000,
-      },
-    }));
+    const writeLogin = (file: string, nickname: string, domain: string, issuer: string, lastRefreshTime: number) => {
+      fs.writeFileSync(path.join(authDir, file), JSON.stringify({
+        account: { uid: `uid-${nickname}`, nickname, enterpriseId: "" },
+        auth: {
+          accessToken: jwt(issuer),
+          refreshToken: jwt("https://refresh.example/auth/realms/x"),
+          domain,
+          expiresAt: Date.now() + 90 * 24 * 3600 * 1000,
+          lastRefreshTime,
+        },
+      }));
+    };
+    writeLogin("gamma.info", "Gamma", "www.codebuddy.cn", "https://www.codebuddy.cn/auth/realms/copilot", 3_000);
+    writeLogin("alpha.info", "Alpha", "www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot", 1_000);
+    writeLogin("beta.info", "Beta", "www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot", 5_000);
     codebuddyAuth.dir = authDir;
     fs.mkdirSync(path.dirname(paths.launchAgent), { recursive: true });
     fs.writeFileSync(paths.launchAgent, "# stub plist\n");
     fs.writeFileSync(paths.stateFile, `${JSON.stringify({ version: 4, pendingRestart: false, config: null }, null, 2)}\n`);
     fs.writeFileSync(paths.modelsCacheFile, `${JSON.stringify({ models: [], fetched_at: "2026-10-01T00:00:00Z", client_version: "9.9.9" }, null, 2)}\n`);
-    // 列表外取值（文件名、裸 uid 或未知账号）一律拒绝，不静默写成死值。
-    const rejected = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: "alpha.info" } }));
-    assert.equal(rejected.status, 400);
-    assert.match((await rejected.json() as { error: { message: string } }).error.message, /listed/);
-    const rejectedUid = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: "uid-Alpha" } }));
-    assert.equal(rejectedUid.status, 400);
-    const rejectedGhost = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: "intl-cli:uid-ghost" } }));
-    assert.equal(rejectedGhost.status, 400);
-    const response = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: "intl-cli:uid-Alpha" } }));
+    const savedAccount = () =>
+      (JSON.parse(fs.readFileSync(paths.gatewayConfig, "utf8")) as { codebuddyAccount?: unknown }).codebuddyAccount;
+    // 单值锁定不再由 Web UI 提交（历史单值只接受 "auto"）；按地域对象里的列表外取值
+    // （文件名、未知账号）与写错地域的账号值一律拒绝，不静默写成死值。
+    const rejectedCases: Array<[unknown, RegExp]> = [
+      ["alpha.info", /codebuddyAccount expects "auto" or a per-region object/],
+      ["uid-Alpha", /codebuddyAccount expects "auto" or a per-region object/],
+      ["intl-cli:uid-ghost", /codebuddyAccount expects "auto" or a per-region object/],
+      [{ intl: "intl-cli:uid-ghost" }, /codebuddyAccount\.intl expects "auto" or a login currently listed/],
+      [{ cn: "cn-cli:uid-Gamma", intl: "alpha.info" }, /codebuddyAccount\.intl expects "auto" or a login currently listed/],
+      // 国际账号写进国内地域（或反之）：地域一致性先于登录列表校验，直接按地域不符拒绝。
+      [{ cn: "intl-cli:uid-Alpha" }, /codebuddyAccount expects "cn" to be "auto" or an account of that region/],
+      [{ intl: "cn-cli:uid-Gamma" }, /codebuddyAccount expects "intl" to be "auto" or an account of that region/],
+    ];
+    for (const [value, message] of rejectedCases) {
+      const rejected = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: value } }));
+      assert.equal(rejected.status, 400, JSON.stringify(value));
+      assert.match((await rejected.json() as { error: { message: string } }).error.message, message);
+    }
+    assert.equal(savedAccount(), undefined, "被拒绝的提交不写配置");
+    assert.deepEqual(calls, [], "被拒绝的提交不触发模型与进程操作");
+    // 只提交国际地域：锁到 Alpha；未提交的国内地域沿用它当前的生效选择 auto（每个地域
+    // 独立、互不影响，与 CLI --switch 的落盘一致）。
+    const response = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: { intl: "intl-cli:uid-Alpha" } } }));
     assert.equal(response.status, 200);
     const payload = await response.json() as { restarting: boolean; applied: string[] };
     assert.deepEqual(payload.applied, ["codebuddyAccount"]);
     // modelsChanged 路径已等待新网关就绪并更新目录，restart 不再单独等待。
     assert.equal(payload.restarting, false);
     // 与 CLI --switch 同一语义：写盘、state 同步、审计、调度重启、失效模型缓存。
-    const saved = JSON.parse(fs.readFileSync(paths.gatewayConfig, "utf8")) as { codebuddyAccount?: string };
-    assert.equal(saved.codebuddyAccount, "intl-cli:uid-Alpha");
-    const state = JSON.parse(fs.readFileSync(paths.stateFile, "utf8")) as { pendingRestart?: boolean; config?: { codebuddyAccount?: string } };
+    assert.deepEqual(savedAccount(), { cn: "auto", intl: "intl-cli:uid-Alpha" });
+    const state = JSON.parse(fs.readFileSync(paths.stateFile, "utf8")) as { pendingRestart?: boolean; config?: { codebuddyAccount?: unknown } };
     assert.equal(state.pendingRestart, true);
-    assert.equal(state.config?.codebuddyAccount, "intl-cli:uid-Alpha");
+    assert.deepEqual(state.config?.codebuddyAccount, { cn: "auto", intl: "intl-cli:uid-Alpha" });
     const cache = JSON.parse(fs.readFileSync(paths.modelsCacheFile, "utf8")) as { fetched_at?: string };
     assert.equal(cache.fetched_at, "2000-01-01T00:00:00Z");
     const audit = fs.readFileSync(paths.stdoutLog, "utf8");
     assert.match(audit, /config changed by `webui config`/);
-    assert.match(audit, /codebuddyAccount: null -> "intl-cli:uid-Alpha"/);
+    assert.match(audit, /codebuddyAccount: null -> \{"cn":"auto","intl":"intl-cli:uid-Alpha"\}/);
     assert.deepEqual(calls, ["gateway", "reload", "update"]);
-    // 切回 auto：显式落 "auto"（与 CLI --switch 一致）。
-    const back = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: "auto" } }));
+    // 再只提交国内地域：国际的锁定原样保留，只改国内（部分对象不会把另一地域重置成 auto）。
+    const cnLocked = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: { cn: "cn-cli:uid-Gamma" } } }));
+    assert.equal(cnLocked.status, 200);
+    assert.deepEqual((await cnLocked.json() as { applied: string[] }).applied, ["codebuddyAccount"]);
+    assert.deepEqual(savedAccount(), { cn: "cn-cli:uid-Gamma", intl: "intl-cli:uid-Alpha" });
+    // 逐地域切回 auto：每次只动提交的地域（显式落 "auto"，与 CLI --switch 一致）。
+    const intlAuto = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: { intl: "auto" } } }));
+    assert.deepEqual((await intlAuto.json() as { applied: string[] }).applied, ["codebuddyAccount"]);
+    assert.deepEqual(savedAccount(), { cn: "cn-cli:uid-Gamma", intl: "auto" });
+    const back = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: { cn: "auto", intl: "auto" } } }));
     assert.equal(back.status, 200);
     assert.deepEqual((await back.json() as { applied: string[] }).applied, ["codebuddyAccount"]);
-    assert.equal(
-      (JSON.parse(fs.readFileSync(paths.gatewayConfig, "utf8")) as { codebuddyAccount?: string }).codebuddyAccount,
-      "auto",
-    );
-    // 语义相同（已是 auto）再提交 auto：无变更、不写盘、不触发模型与进程操作。
-    const noop = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: "auto" } }));
+    assert.deepEqual(savedAccount(), { cn: "auto", intl: "auto" });
+    // 语义相同（已是两地 auto）再提交——对象少写一个地域，或历史单值 "auto"：无变更、
+    // 不写盘、不触发模型与进程操作。
+    const noop = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: { intl: "auto" } } }));
     assert.equal(noop.status, 200);
     assert.deepEqual((await noop.json() as { applied: string[] }).applied, []);
-    assert.deepEqual(calls, ["gateway", "reload", "update", "gateway", "reload", "update"]);
+    const legacyAuto = await handler(authedRequest("/ui/api/config", { json: { codebuddyAccount: "auto" } }));
+    assert.equal(legacyAuto.status, 200, "历史单值 auto 仍被接受，等价于两地 auto");
+    assert.deepEqual((await legacyAuto.json() as { applied: string[] }).applied, []);
+    assert.deepEqual(calls, Array.from({ length: 4 }, () => ["gateway", "reload", "update"]).flat());
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -783,11 +835,20 @@ test("POST /ui/api/config rejects invalid values and unknown fields", async () =
       ...[true, false, "on", 1, null, [], {}].map((value) => ({
         json: { upstreamOnly: value }, message: /Unsupported field: upstreamOnly/,
       })),
-      // codebuddyAccount 形状校验：只接受 "auto" 或 .info 纯文件名（拒绝路径注入与非字符串）。
+      // codebuddyAccount 形状校验：按地域对象，每个地域只接受 "auto" 或该地域的账号选择
+      // 值（拒绝路径注入、裸 uid、非字符串与未知地域键）；单值只接受历史 "auto"。
       { json: { codebuddyAccount: "../evil.info" }, message: /codebuddyAccount expects/ },
       { json: { codebuddyAccount: "sub/dir.info" }, message: /codebuddyAccount expects/ },
       { json: { codebuddyAccount: "alpha" }, message: /codebuddyAccount expects/ },
       { json: { codebuddyAccount: 123 }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: { cn: "../evil.info" } }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: { intl: "sub/dir.info" } }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: { intl: "uid-Alpha" } }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: { cn: 123 } }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: { cn: null } }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: { us: "auto" } }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: { cn: "intl-cli:uid-Alpha" } }, message: /codebuddyAccount expects/ },
+      { json: { codebuddyAccount: [] }, message: /codebuddyAccount expects/ },
       { json: { codebuddyRegion: "cn" }, message: /Unsupported field/ },
       { json: { upstreamBaseUrl: "http://evil" }, message: /Unsupported field/ },
       { json: {}, message: /no supported fields/ },

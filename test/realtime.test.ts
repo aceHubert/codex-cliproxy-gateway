@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { managedCodexServiceToml, managedCodexToml } from "../apps/gateway/src/cli.ts";
 import { createGatewayHandler } from "../apps/gateway/src/gateway-composition.ts";
+import { catalogWithCacheFallback } from "../apps/gateway/src/gateway.ts";
 import { renderLaunchAgent } from "../apps/gateway/src/launchd.ts";
 import { resolvePaths } from "../apps/gateway/src/paths.ts";
 import {
@@ -13,6 +14,9 @@ import {
   realtimeAccessError,
   realtimeWebSocketHandler,
   realtimeWebSocketTarget,
+  shortenOverloadRetry,
+  shortenOverloadRetryHeaderSeconds,
+  shortenOverloadRetrySseBody,
   turnIdFromResponseCreate,
 } from "../apps/gateway/src/realtime.ts";
 import { websocketLogFile } from "../apps/gateway/src/request-log.ts";
@@ -1612,4 +1616,104 @@ test("realtime sideband dial failure surfaces as 502 instead of a silent 101", a
     gateway.stop(true);
     upstream.stop(true);
   }
+});
+
+test("shortenOverloadRetry 把过载退避改写为 max(原值%15, 10) 秒", () => {
+  const data = { url: "wss://upstream/v1/responses", headers: {}, queue: [], queuedBytes: 0 };
+  const frame = JSON.stringify({
+    type: "error",
+    error: {
+      message: "Our servers are currently overloaded. Please try again later.",
+      type: "service_unavailable_error",
+      param: null,
+      code: "server_is_overloaded",
+      headers: { "retry-after": "365", "retry-after-ms": "365000" },
+    },
+  });
+
+  // 365 % 15 = 5，取下限 10；两个时间字段同步改写，帧的其余结构原样保留。
+  const shortened = shortenOverloadRetry(data, frame);
+  assert.equal(JSON.parse(shortened).error.headers["retry-after"], "10");
+  assert.equal(JSON.parse(shortened).error.headers["retry-after-ms"], "10000");
+  assert.equal(JSON.parse(shortened).error.code, "server_is_overloaded");
+
+  // 350 % 15 = 5 → 下限 10。
+  const fifty = shortenOverloadRetry(data, frame.replace(/365/g, "350"));
+  assert.equal(JSON.parse(fifty).error.headers["retry-after"], "10");
+  assert.equal(JSON.parse(fifty).error.headers["retry-after-ms"], "10000");
+
+  // 原值 20 > 下限 10：正常缩短到 10；原值 8 < 下限：绝不拉长，保持 8。
+  const tiny = shortenOverloadRetry(data, frame.replace(/365/g, "20"));
+  assert.equal(JSON.parse(tiny).error.headers["retry-after"], "10");
+  const subFloor = shortenOverloadRetry(data, frame.replace(/365/g, "8"));
+  assert.equal(JSON.parse(subFloor).error.headers["retry-after"], "8");
+
+  // 不限定错误码与数值：任何带 retry-after 的 error 帧都缩短（3600 % 15 = 0 → 下限 10）。
+  const otherCode = frame.replace("server_is_overloaded", "some_future_capacity_code");
+  assert.equal(JSON.parse(shortenOverloadRetry(data, otherCode)).error.headers["retry-after"], "10");
+  assert.equal(JSON.parse(shortenOverloadRetry(data, frame.replace(/365/g, "3600"))).error.headers["retry-after"], "10");
+  // 非 error 帧、缺 retry-after 的帧一律原样返回。
+  const created = JSON.stringify({ type: "response.created", sequence_number: 0 });
+  assert.equal(shortenOverloadRetry(data, created), created);
+  const noRetry = JSON.stringify({
+    type: "error",
+    error: { code: "server_is_overloaded", headers: {} },
+  });
+  assert.equal(shortenOverloadRetry(data, noRetry), noRetry);
+});
+
+
+test("shortenOverloadRetryHeaderSeconds 对 429/503 的 Retry-After 头用同一公式", () => {
+  assert.equal(shortenOverloadRetryHeaderSeconds("365"), "10");
+  assert.equal(shortenOverloadRetryHeaderSeconds("350"), "10");
+  assert.equal(shortenOverloadRetryHeaderSeconds("12"), "12");
+  assert.equal(shortenOverloadRetryHeaderSeconds("soon"), "soon");
+});
+
+test("shortenOverloadRetrySseBody 逐行改写流内错误并跨 chunk 断行", async () => {
+  const errorEvent = 'event: error\ndata: {"type":"error","error":{"code":"server_is_overloaded","headers":{"retry-after":"365","retry-after-ms":"365000"}}}\n\n';
+  const completedEvent = 'event: response.completed\ndata: {"type":"response.completed","sequence_number":5}\n\n';
+  // 第一个错误事件从 JSON 中间断开，验证跨 chunk 缓冲。
+  const cut = errorEvent.indexOf("server_is");
+  const chunks = [errorEvent.slice(0, cut), errorEvent.slice(cut), completedEvent, errorEvent];
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+  const text = await new Response(shortenOverloadRetrySseBody(stream)).text();
+
+  // 两个错误事件都改写成 10s。
+  assert.equal((text.match(/"retry-after":"10"/g) ?? []).length, 2);
+  assert.equal((text.match(/"retry-after":"365"/g) ?? []).length, 0);
+  // event 行与 completed 事件原样保留。
+  assert.equal((text.match(/event: error/g) ?? []).length, 2);
+  assert.ok(text.includes('"type":"response.completed","sequence_number":5'));
+});
+
+
+test("catalogWithCacheFallback 超时后回退插件本地缓存", async () => {
+  const registry = {
+    plugins: [
+      { getCatalog: () => Promise.resolve({ models: [{ id: "cached-a" }, { id: "cached-b" }] }) },
+      { getCatalog: () => ({ models: [] }) },
+    ],
+  };
+  // 实时目录永远不返回（模拟网络挂起）：50ms 超时后必须拿到缓存目录。
+  const hung = catalogWithCacheFallback(
+    registry, undefined, "/v1",
+    () => new Promise(() => {}), 50,
+  );
+  const started = Date.now();
+  const catalog = await hung;
+  assert.ok(Date.now() - started < 2000);
+  assert.deepEqual(catalog.models.map((m: { id: string }) => m.id), ["cached-a", "cached-b"]);
+  // 正常路径：实时目录成功时直接用，不碰缓存。
+  const fresh = await catalogWithCacheFallback(
+    registry, undefined, "/v1",
+    () => Promise.resolve({ models: [{ id: "live" }] }), 50,
+  );
+  assert.deepEqual(fresh.models.map((m: { id: string }) => m.id), ["live"]);
 });

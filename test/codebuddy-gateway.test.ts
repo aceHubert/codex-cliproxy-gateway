@@ -5,7 +5,7 @@ import path from "node:path";
 import { test as testOutsideHostScope } from "node:test";
 import { createCodebuddyAdapter, createCodebuddyPlugin, validateCodebuddyConfig } from "@agent-proxy/codebuddy";
 import { createCodebuddyCatalogStore } from "@agent-proxy/codebuddy/catalog";
-import { CodebuddyCredentialError, type CodebuddyCredential } from "@agent-proxy/codebuddy/credentials";
+import { CodebuddyCredentialError, type CodebuddyAccountConfig, type CodebuddyCredential } from "@agent-proxy/codebuddy/credentials";
 import fingerprintData from "@agent-proxy/codebuddy/fingerprint-data.json";
 import { CODEBUDDY_AGENT_SYSTEM_PROMPT, CODEBUDDY_CLI_VERSION, CODEBUDDY_WORKBUDDY_CLI_VERSION, CODEBUDDY_WORKBUDDY_VERSION } from "@agent-proxy/codebuddy/request-context";
 import { getHostServices, withHostServices } from "@agent-proxy/plugin-api";
@@ -611,29 +611,35 @@ test("CodeBuddy 单地域目录请求失败仍展示并服务另一地域", asyn
   });
 });
 
-test("CodeBuddy 锁定账号时仅展示锁定地域，双地域同账号不扩大授权范围", async () => {
+test("CodeBuddy 账号锁定只作用于所选地域：同账号双地域登录时另一地域照常 auto（历史单值与按地域对象等价）", async () => {
+  const endpoints = {
+    cn: "https://copilot.tencent.com/v2/chat/completions",
+    intl: "https://www.codebuddy.ai/v2/chat/completions",
+  };
   for (const region of ["cn", "intl"] as const) {
-    await fixture(async ({ create, directory, catalogFetches }) => {
-      const authDirectory = path.join(directory, "auth");
-      writeRegionalLogins(authDirectory);
-      const handler = create({ authDirectory, config: { codebuddyAccount: `${region}-cli:uid-shared` } });
-      const response = await handler(new Request("http://127.0.0.1:8320/v1/models"));
-      assert.equal(response.status, 200);
-      const catalog = await response.json() as Json;
-      assert.deepEqual(
-        catalog.data.filter((model: Json) => /^(codebuddy|workbuddy)-(cn|intl)\//.test(model.id)).map((model: Json) => model.id),
-        [`codebuddy-${region}/gpt-5.6-luna`],
-        "显式地域账号锁定不能因枚举目录而切换到同账号的另一地域登录",
-      );
-      assert.equal(catalogFetches.length, 2, "锁定地域仍可按同地域产品回退拉取 cli/work 目录");
-      const result = await handler(request(`codebuddy-${region}/gpt-5.6-luna`, { stream: false }));
-      assert.equal(result.status, 200);
-      await result.json();
-      const otherRegion = region === "cn" ? "intl" : "cn";
-      const rejected = await handler(request(`codebuddy-${otherRegion}/gpt-5.6-luna`, { stream: false }));
-      assert.equal(rejected.status, 503, "显式请求另一地域也不能突破账号锁定");
-      assert.equal((await rejected.json() as Json).error.type, "configuration_error");
-    });
+    const locked = `${region}-cli:uid-shared`;
+    for (const codebuddyAccount of [locked, { [region]: locked }] as CodebuddyAccountConfig[]) {
+      await fixture(async ({ create, directory, chats, catalogFetches }) => {
+        const authDirectory = path.join(directory, "auth");
+        writeRegionalLogins(authDirectory);
+        const handler = create({ authDirectory, config: { codebuddyAccount } });
+        const response = await handler(new Request("http://127.0.0.1:8320/v1/models"));
+        assert.equal(response.status, 200);
+        const catalog = await response.json() as Json;
+        assert.deepEqual(
+          catalog.data.filter((model: Json) => /^(codebuddy|workbuddy)-(cn|intl)\//.test(model.id)).map((model: Json) => model.id),
+          ["codebuddy-cn/gpt-5.6-luna", "codebuddy-intl/gpt-5.6-luna"],
+          "锁定地域固定使用所选账号，未涉及的地域按 auto 照常可选",
+        );
+        assert.equal(catalogFetches.length, 4, "锁定地域按同地域产品回退拉取 cli/work 目录，另一地域 auto 各拉一次");
+        for (const target of ["cn", "intl"] as const) {
+          const result = await handler(request(`codebuddy-${target}/gpt-5.6-luna`, { stream: false }));
+          assert.equal(result.status, 200, `${target} 地域请求应成功`);
+          await result.json();
+        }
+        assert.deepEqual(chats.map((chat) => chat.url), [endpoints.cn, endpoints.intl], "每个地域的请求只用该地域的登录，锁定不串地域");
+      });
+    }
   }
 });
 
@@ -1067,23 +1073,26 @@ test("config --codebuddy 只管开关并写入审计；codebuddy --switch 是账
     writeLogin("beta.info", "Beta", 5_000);
     const pick = (keys: SelectKey[]) =>
       codebuddyCommand({ interactive: true, keySource: scriptedKeys(keys), authDirectory: authDir });
-    // auto 命中 beta → 菜单 = auto, alpha；↓ + Enter 锁定 alpha（锁定值 = 账号 uid）。
+    // 国际地域 auto 命中 beta → 菜单 = Intl Auto(Beta), uid-alpha；↓ + Enter 锁定 alpha。
+    // 选择只写所选地域，未涉及的国内地域显式落 auto（按地域对象）。
     await pick(["down", "enter"]);
-    assert.equal((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, "intl-cli:uid-Alpha");
-    assert.equal((JSON.parse(fs.readFileSync(stateFile, "utf8")) as Json).config.codebuddyAccount, "intl-cli:uid-Alpha", "state.config 同步");
-    assert.match(fs.readFileSync(path.join(runtimeHome, "gateway.log"), "utf8"), /codebuddyAccount: null -> "intl-cli:uid-Alpha"/);
+    const locked = { cn: "auto", intl: "intl-cli:uid-Alpha" };
+    assert.deepEqual((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, locked);
+    assert.deepEqual((JSON.parse(fs.readFileSync(stateFile, "utf8")) as Json).config.codebuddyAccount, locked, "state.config 同步");
+    assert.match(fs.readFileSync(path.join(runtimeHome, "gateway.log"), "utf8"), /codebuddyAccount: null -> \{"cn":"auto","intl":"intl-cli:uid-Alpha"\}/);
 
     printed.length = 0;
     await runCli(["config"]);
     const accountStatus = JSON.parse(printed.join("\n")) as Json;
-    assert.equal(accountStatus.codebuddyAccount, "intl-cli:uid-Alpha");
+    assert.deepEqual(accountStatus.codebuddyAccount, locked);
 
-    // 首项 Enter 切回 auto；取消不改配置。
-    await pick(["enter"]);
-    assert.equal((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, "auto");
+    // 光标停在当前锁定的 Alpha 上：向上再回车把国际地域切回 auto；取消不改配置。
+    const allAuto = { cn: "auto", intl: "auto" };
+    await pick(["up", "enter"]);
+    assert.deepEqual((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, allAuto);
     printed.length = 0;
     await pick(["cancel"]);
-    assert.equal((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, "auto");
+    assert.deepEqual((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, allAuto);
     assert.ok(printed.some((line) => /switch cancelled/.test(line)), "取消要有明确提示");
 
     printed.length = 0;
@@ -1109,7 +1118,7 @@ test("config --codebuddy 只管开关并写入审计；codebuddy --switch 是账
     await assert.rejects(runCli(["config", "--codebuddy-switch", "on"]), /Unknown option --codebuddy-switch/);
     // 顶层 codebuddy --switch 在非交互终端报错且不写配置（不选即 auto）；必须带 --switch。
     await assert.rejects(runCli(["codebuddy", "--switch"]), /interactive terminal.*auto/s);
-    assert.equal((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, "auto");
+    assert.deepEqual((JSON.parse(fs.readFileSync(gatewayConfig, "utf8")) as Json).codebuddyAccount, allAuto);
     await assert.rejects(runCli(["codebuddy"]), /requires --switch/);
   } finally {
     console.log = oldLog;
@@ -1124,7 +1133,7 @@ test("config --codebuddy 只管开关并写入审计；codebuddy --switch 是账
   }
 });
 
-test("promptCodebuddyAccountSelection：箭头选择/取消；auto 置顶且不重复列出它命中的登录", async () => {
+test("promptCodebuddyAccountSelection：只有一个地域有登录时只有一页——箭头选择/取消，光标停在当前选择，auto 置顶且不重复列出它命中的登录", async () => {
   const { promptCodebuddyAccountSelection } = await import("../apps/gateway/src/cli.ts");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-switch-"));
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -1135,40 +1144,45 @@ test("promptCodebuddyAccountSelection：箭头选择/取消；auto 置顶且不�
       auth: { accessToken: token, refreshToken: token, domain: "www.codebuddy.ai", expiresAt: Date.now() + 90 * 24 * 3600 * 1000, lastRefreshTime },
     }));
   };
-  const pick = (keys: SelectKey[], authDirectory = directory) =>
-    promptCodebuddyAccountSelection({ interactive: true, keySource: scriptedKeys(keys), authDirectory });
+  const pick = (keys: SelectKey[], authDirectory = directory, currentAccount?: CodebuddyAccountConfig) =>
+    promptCodebuddyAccountSelection({ interactive: true, keySource: scriptedKeys(keys), authDirectory, currentAccount });
   const oldLog = console.log;
   const oldWrite = process.stdout.write.bind(process.stdout);
   const lines: string[] = [];
   console.log = (value?: unknown) => { lines.push(String(value)); };
   process.stdout.write = ((text: string | Uint8Array) => { lines.push(String(text)); return true; }) as typeof process.stdout.write;
   try {
-    // 同 profile 两份登录，beta 更近刷新 → auto 命中 beta，它不再单独列出；列表 = auto, alpha, broken。
+    // 国际地域两份登录，beta 更近刷新 → 该地域 auto 命中 beta，它不再单独列出；本页 = Auto(Beta), uid-alpha。
     writeLogin("alpha.info", "uid-alpha", 1_000);
     writeLogin("beta.info", "uid-beta", 5_000);
     fs.writeFileSync(path.join(directory, "broken.info"), "{ not json");
 
-    assert.equal(await pick(["enter"]), "auto", "首项是 auto");
-    assert.equal(await pick(["down", "enter"]), "intl-cli:uid-alpha", "选中项的值是 profile 作用域账号值");
-    // broken 不可选且到底不环绕：第二次 down 仍停在 alpha。
-    assert.equal(await pick(["down", "down", "enter"]), "intl-cli:uid-alpha");
-    assert.equal(await pick(["up", "enter"]), "auto", "到顶不环绕");
-    assert.equal(await pick(["other", "enter"]), "auto", "无关按键忽略");
+    // 未配置即 auto：光标停在 auto 上，直接回车确认的就是它。
+    assert.deepEqual(await pick(["enter"]), [{ region: "intl", account: "auto" }], "回车确认光标所在的当前选择");
+    assert.deepEqual(await pick(["down", "enter"]), [{ region: "intl", account: "intl-cli:uid-alpha" }], "选中项的值是 profile 作用域账号值");
+    // 到底不环绕：第二次 down 仍停在 alpha。
+    assert.deepEqual(await pick(["down", "down", "enter"]), [{ region: "intl", account: "intl-cli:uid-alpha" }]);
+    assert.deepEqual(await pick(["up", "enter"]), [{ region: "intl", account: "auto" }], "到顶不环绕");
+    assert.deepEqual(await pick(["other", "enter"]), [{ region: "intl", account: "auto" }], "无关按键忽略");
     assert.equal(await pick(["down", "cancel"]), undefined, "取消不返回任何选择");
+    // 光标停在该地域当前的生效选择上：已锁定 alpha 时直接回车即保持 alpha，向上才切回 auto。
+    assert.deepEqual(await pick(["enter"], directory, "intl-cli:uid-alpha"), [{ region: "intl", account: "intl-cli:uid-alpha" }]);
+    assert.deepEqual(await pick(["up", "enter"], directory, "intl-cli:uid-alpha"), [{ region: "intl", account: "auto" }]);
 
-    // 去掉 ANSI 后收集出现过的菜单项：auto 置顶并标出当前命中账号，beta 不单独出现，损坏项带 unusable。
-    const menuItems = new Set(
+    // 去掉 ANSI 后收集出现过的菜单项：auto 置顶并标出当前命中账号，beta 不单独出现。
+    const items = [...new Set(
       lines.join("").split("\n")
         .map((line) => line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""))
-        .filter((line) => /^[> ] \S/.test(line))
+        .filter((line) => /^[> ] /.test(line))
         .map((line) => line.slice(2)),
-    );
-    const items = [...menuItems];
-    assert.ok(items.includes("Auto(uid-beta / intl)"), items.join(" | "));
-    assert.ok(items.includes("uid-alpha / intl"), items.join(" | "));
-    assert.ok(items.some((item) => item.startsWith("broken.info（") && item.endsWith(" (unusable)")), items.join(" | "));
-    assert.ok(!items.includes("uid-beta / intl"), "auto 命中的登录不再单独列出");
-    assert.match(lines.join("\n"), /↑\/↓ move · Enter select · Esc cancel/);
+    )];
+    assert.ok(items.includes("*Auto(uid-beta / intl)"), items.join(" | "));
+    assert.ok(items.includes(" uid-alpha / intl"), items.join(" | "));
+    assert.ok(!items.includes(" uid-beta / intl"), "auto 命中的登录不再单独列出");
+    assert.match(lines.join("\n"), /Select the CodeBuddy\/WorkBuddy account for Intl \(\* = current\):/);
+    assert.match(lines.join("\n"), /↑\/↓ move · Enter confirm and save · Esc cancel \(nothing saved\)/);
+    // 无法判定地域的损坏登录进不了任何地域的菜单：菜单上方单独一行只读提示。
+    assert.match(lines.join(""), /Unreadable logins \(not selectable\): broken.info（.*） \(unusable\)/);
     // 菜单期间隐藏光标，结束后恢复。
     assert.ok(lines.includes("\x1b[?25l") && lines.includes("\x1b[?25h"));
 
@@ -1188,6 +1202,160 @@ test("promptCodebuddyAccountSelection：箭头选择/取消；auto 置顶且不�
   } finally {
     console.log = oldLog;
     process.stdout.write = oldWrite;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("promptCodebuddyAccountSelection：一次会话按地域分页，各地域的光标停在当前选择，全部确认后一并返回", async () => {
+  const { promptCodebuddyAccountSelection } = await import("../apps/gateway/src/cli.ts");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-switch-regions-"));
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const writeLogin = (file: string, domain: string, uid: string, lastRefreshTime: number) => {
+    const token = `header.${encode({ iss: `https://${domain}/auth/realms/copilot` })}.sig`;
+    fs.writeFileSync(path.join(directory, file), JSON.stringify({
+      account: { uid, enterpriseId: "" },
+      auth: { accessToken: token, refreshToken: token, domain, expiresAt: Date.now() + 90 * 24 * 3600 * 1000, lastRefreshTime },
+    }));
+  };
+  const pick = (keys: SelectKey[], currentAccount?: CodebuddyAccountConfig) =>
+    promptCodebuddyAccountSelection({ interactive: true, keySource: scriptedKeys(keys), authDirectory: directory, currentAccount });
+  const oldLog = console.log;
+  const oldWrite = process.stdout.write.bind(process.stdout);
+  const lines: string[] = [];
+  console.log = (value?: unknown) => { lines.push(String(value)); };
+  process.stdout.write = ((text: string | Uint8Array) => { lines.push(String(text)); return true; }) as typeof process.stdout.write;
+  /** 按页切分本轮输出：标题到下一个标题之间是该页的菜单行（去 ANSI、去掉光标列）与提示行。 */
+  const pages = () => {
+    const output: Array<{ header: string; rows: string[]; footers: string[] }> = [];
+    const headed = lines.join("").replace(/Select the CodeBuddy\/WorkBuddy account for [^\n]*?:/g, "\n$&\n");
+    for (const raw of headed.split("\n")) {
+      if (raw.startsWith("Select the CodeBuddy/WorkBuddy account for ")) {
+        output.push({ header: raw, rows: [], footers: [] });
+        continue;
+      }
+      const page = output.at(-1);
+      if (page === undefined) continue;
+      const line = raw.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      if (/^[> ] [ *]/.test(line) && !page.rows.includes(line.slice(2))) page.rows.push(line.slice(2));
+      else if (line.includes("↑/↓") && !page.footers.includes(line.trim())) page.footers.push(line.trim());
+    }
+    return output;
+  };
+  try {
+    // 国内两份（cn-b 更新）、国际一份（全局最新）；国内显式锁定了较旧的 cn-a。
+    writeLogin("cn-a.info", "www.codebuddy.cn", "uid-cn-a", 1_000);
+    writeLogin("cn-b.info", "www.codebuddy.cn", "uid-cn-b", 5_000);
+    writeLogin("intl.info", "www.codebuddy.ai", "uid-intl", 9_000);
+    const current: CodebuddyAccountConfig = { cn: "cn-cli:uid-cn-a", intl: "auto" };
+    const intlPage = { header: "Select the CodeBuddy/WorkBuddy account for Intl (step 2 of 2) (* = current):", rows: ["*Auto(uid-intl / intl)"] };
+
+    // 国内一页、国际一页：每页的 auto 标出它在该地域命中的登录，当前选择用 * 标出且光标停在
+    // 它上面；当前显式锁定的 cn-a 即使不是 auto 命中的那份也单独列出、可重新选中。
+    // 两页都直接回车 = 两地都保持现状；全部确认后按页序一并返回。
+    lines.length = 0;
+    assert.deepEqual(await pick(["enter", "enter"], current), [{ region: "cn", account: "cn-cli:uid-cn-a" }, { region: "intl", account: "auto" }]);
+    assert.deepEqual(pages(), [
+      {
+        header: "Select the CodeBuddy/WorkBuddy account for CN (step 1 of 2) (* = current):",
+        rows: [" Auto(uid-cn-b / cn)", "*uid-cn-a / cn"],
+        footers: ["↑/↓ move · Enter confirm (next: Intl) · Esc cancel (nothing saved)"],
+      },
+      { ...intlPage, footers: ["↑/↓ move · Enter confirm and save · Esc cancel (nothing saved)"] },
+    ]);
+    // 第一页改选国内的 auto，第二页直接回车保持国际的 auto。
+    assert.deepEqual(await pick(["up", "enter", "enter"], current), [{ region: "cn", account: "auto" }, { region: "intl", account: "auto" }]);
+
+    // 历史单值字符串同样分页：锁定的账号归入它所属的地域，另一地域为 auto。
+    lines.length = 0;
+    assert.deepEqual(await pick(["enter", "enter"], "cn-cli:uid-cn-a"), [{ region: "cn", account: "cn-cli:uid-cn-a" }, { region: "intl", account: "auto" }]);
+    assert.deepEqual(pages()[0]?.rows, [" Auto(uid-cn-b / cn)", "*uid-cn-a / cn"]);
+
+    // 当前锁定的账号已登出：国内页补一条「保持现状」项，光标停在它上面——直接回车不会把这个
+    // 地域改写成 auto；向上才改选 auto。后一页取消会放弃整次会话（包括前一页已确认的选择）。
+    fs.rmSync(path.join(directory, "cn-a.info"));
+    lines.length = 0;
+    assert.deepEqual(await pick(["enter", "enter"], current), [{ region: "cn", account: "cn-cli:uid-cn-a" }, { region: "intl", account: "auto" }]);
+    assert.deepEqual(pages()[0]?.rows, [" Auto(uid-cn-b / cn)", "*cn-cli:uid-cn-a (login not found; falls back to auto)"]);
+    assert.deepEqual(await pick(["up", "enter", "enter"], current), [{ region: "cn", account: "auto" }, { region: "intl", account: "auto" }]);
+    assert.equal(await pick(["up", "enter", "cancel"], current), undefined, "后一页取消整次会话");
+  } finally {
+    console.log = oldLog;
+    process.stdout.write = oldWrite;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("CodeBuddy 账号按地域独立选择：国内锁定某账号时国际照常 auto（含历史单值字符串）", { timeout: 60_000 }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-region-accounts-"));
+  const authDirectory = path.join(directory, "auth");
+  fs.mkdirSync(authDirectory);
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const writeLogin = (file: string, domain: string, uid: string, lastRefreshTime: number) => {
+    const token = `header.${encode({ iss: `https://${domain}/auth/realms/copilot` })}.sig`;
+    fs.writeFileSync(path.join(authDirectory, file), JSON.stringify({
+      account: { uid, enterpriseId: "" },
+      auth: { accessToken: token, refreshToken: token, domain, expiresAt: Date.now() + 90 * 24 * 3600 * 1000, lastRefreshTime },
+    }));
+  };
+  const MODELS = ["codebuddy-cn/gpt-5.6-luna", "codebuddy-intl/gpt-5.6-luna", "workbuddy-cn/gpt-5.6-luna", "workbuddy-intl/gpt-5.6-luna"];
+  /** 按给定配置跑一遍：刷新目录后依次请求四个前缀，记录模型列表、状态码与各请求发往上游的账号。 */
+  const scenario = async (codebuddyAccount: CodebuddyAccountConfig | undefined) => {
+    const runDirectory = fs.mkdtempSync(path.join(directory, "run-"));
+    const config: GatewayConfig = {
+      zcode: false, qoder: false, agy: false, opencodeZen: false,
+      host: "127.0.0.1", port: 8320, mountPath: "/v1", prefix: "cliproxy/", codebuddy: true,
+      ...(codebuddyAccount === undefined ? {} : { codebuddyAccount }),
+      officialBaseUrl: "https://official.invalid/v1", upstreamBaseUrl: "https://cpa.invalid/v1", catalogPath: path.join(runDirectory, "catalog.json"),
+    };
+    let upstreamUser = "";
+    const adapter = withFixtureAdapterHost(config, gatewayFixturePaths(runDirectory), () => createCodebuddyAdapter(config, {
+      authDirectory, cacheDirectory: runDirectory, catalogMode: "manual", refreshCatalogOnStart: false,
+      fetch: async (url, init) => {
+        upstreamUser = new Headers(init.headers).get("x-user-id") ?? "";
+        if (!url.endsWith("/v3/config")) return chatUpstream();
+        const data = configData();
+        data.data.agents = [{ name: "cli", models: ["gpt-5.6-luna"] }, { name: "workbuddy", models: ["gpt-5.6-luna"] }];
+        return Response.json(data);
+      },
+    }));
+    try {
+      await adapter.refreshCatalog();
+      const listed = (await adapter.catalog()).models.map((entry) => entry.slug).sort();
+      const statuses: Record<string, number> = {};
+      const upstreamUsers: string[] = [];
+      for (const slug of MODELS) {
+        const response = await adapter.forward(request(slug), { model: slug, input: "你好" });
+        statuses[slug] = response.status;
+        upstreamUsers.push(upstreamUser);
+        await response.text().catch(() => "");
+      }
+      return { listed, statuses, upstreamUsers };
+    } finally {
+      adapter.close();
+    }
+  };
+  try {
+    // 国内两份登录（cn-b 更新）、国际一份（全局最新）。
+    writeLogin("cn-a.info", "www.codebuddy.cn", "uid-cn-a", 1_000);
+    writeLogin("cn-b.info", "www.codebuddy.cn", "uid-cn-b", 5_000);
+    writeLogin("intl.info", "www.codebuddy.ai", "uid-intl", 9_000);
+    const auto = await scenario(undefined);
+    assert.deepEqual(auto, {
+      listed: [...MODELS].sort(),
+      statuses: Object.fromEntries(MODELS.map((slug) => [slug, 200])),
+      upstreamUsers: ["uid-cn-b", "uid-intl", "uid-cn-b", "uid-intl"],
+    });
+    // 按地域对象与历史单值字符串语义一致：国内请求改用锁定的账号，国际地域照常 auto。
+    for (const codebuddyAccount of [{ cn: "cn-cli:uid-cn-a" }, "cn-cli:uid-cn-a"] as CodebuddyAccountConfig[]) {
+      const locked = await scenario(codebuddyAccount);
+      assert.deepEqual(locked.listed, auto.listed, "锁定国内账号不影响国际地域的目录");
+      assert.deepEqual(locked.statuses, auto.statuses, "国际地域照常可用，不再因地域不符报错");
+      assert.deepEqual(locked.upstreamUsers, ["uid-cn-a", "uid-intl", "uid-cn-a", "uid-intl"], "只有国内请求改用锁定的账号");
+    }
+    // 两地同时锁定：互不影响。
+    const both = await scenario({ cn: "cn-cli:uid-cn-a", intl: "intl-cli:uid-intl" });
+    assert.deepEqual(both.upstreamUsers, ["uid-cn-a", "uid-intl", "uid-cn-a", "uid-intl"]);
+  } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });

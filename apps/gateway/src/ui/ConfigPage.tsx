@@ -5,6 +5,7 @@ import {
   getUiStatus,
   postUiConfig,
   restartCodexAppServers,
+  type CodebuddyAccountRegion,
   type UiConfig,
   type UiConfigChanges,
   type UiStatus, type ExcludedModelGroup
@@ -25,12 +26,15 @@ const EXCLUDED_GROUP_EXAMPLES: Record<string, string> = {
   "opencode-zen": "mimo-*",
 };
 
+/** 账号选择的两个地域：国内在前、国际在后（与 CLI --switch 菜单一致）。 */
+const CODEBUDDY_ACCOUNT_REGIONS: readonly CodebuddyAccountRegion[] = ["cn", "intl"];
+
 /** 表单态：数值/大小字段保持字符串，与服务端 CLI 解析规则一致。
- * codebuddyAccount 为归一后的凭据选择值（"auto" 或 .info 文件名），随表单保存写盘。 */
+ * codebuddyAccount 为各地域的凭据选择值（"auto" 或账号选择值），随表单保存写盘。 */
 interface FormState {
   zcode: boolean;
   codebuddy: boolean;
-  codebuddyAccount: string;
+  codebuddyAccount: Record<CodebuddyAccountRegion, string>;
   qoder: boolean;
   agy: boolean;
   opencodeZen: boolean;
@@ -152,8 +156,11 @@ export function ConfigPage({
       setForm({
         zcode: next.editable.zcode,
         codebuddy: next.editable.codebuddy,
-        // 兼容未带该字段的后端（升级窗口期）：缺省视为 auto。
-        codebuddyAccount: next.editable.codebuddyAccount ?? "auto",
+        // 兼容未带该字段的后端（升级窗口期）：缺省视为两地 auto。
+        codebuddyAccount: {
+          cn: next.editable.codebuddyAccount?.cn ?? "auto",
+          intl: next.editable.codebuddyAccount?.intl ?? "auto",
+        },
         qoder: next.editable.qoder,
         agy: next.editable.agy,
         // 兼容未带该字段的后端（升级窗口期）：缺省视为关闭。
@@ -184,7 +191,8 @@ export function ConfigPage({
     if (!config || !form) return false;
     return form.zcode !== config.editable.zcode
       || form.codebuddy !== config.editable.codebuddy
-      || form.codebuddyAccount !== (config.editable.codebuddyAccount ?? "auto")
+      || CODEBUDDY_ACCOUNT_REGIONS.some((region) =>
+        form.codebuddyAccount[region] !== (config.editable.codebuddyAccount?.[region] ?? "auto"))
       || form.qoder !== config.editable.qoder
       || form.agy !== config.editable.agy
       || form.opencodeZen !== (config.editable.opencodeZen === true)
@@ -215,20 +223,38 @@ export function ConfigPage({
   const codebuddyAccounts = Array.isArray(config?.detected.codebuddyAccounts)
     ? config.detected.codebuddyAccounts
     : [];
-  /** 账号下拉选项：auto 当前命中的登录折叠进 auto 项（与 CLI --switch 菜单一致），
-   * 但当前锁定的账号始终保持可选；损坏登录展示但不可选。选项值 = `profile:uid`
-   * （同账号跨地域多行时唯一，可钉住地域），无 uid 登录为文件名。 */
-  const codebuddyAccountOptions = codebuddyAccounts.filter((account) =>
-    !account.autoResolved || (form !== null && account.value === form.codebuddyAccount));
-  /** 悬空值兜底：锁定的账号已不在登录列表（如该账号已登出）时补占位项，保证
-   * select 值不悬空；运行期已回退 auto，用户可改选其他账号。 */
-  const codebuddyAccountMissing = form !== null
-    && form.codebuddyAccount !== "auto"
-    && !codebuddyAccountOptions.some((account) => account.value === form.codebuddyAccount);
-  /** auto 项展示「auto 规则此刻命中的登录」（最近刷新），与当前是否锁定无关——
-   * 不能用 codebuddyAccountLabel：那是当前配置实际命中的账号，锁定状态下会显示
-   * 被锁定账号而非 auto 将命中的账号。无有效登录时只显示模式文案。 */
-  const codebuddyAutoAccountLabel = codebuddyAccounts.find((account) => account.autoResolved)?.label;
+  /** 各地域的账号下拉选项：该地域 auto 当前命中的登录折叠进 auto 项（与 CLI --switch
+   * 菜单一致），但该地域当前显式选中的账号始终保持可选；损坏登录与无法判定地域的
+   * 登录不进下拉。选项值 = `profile:uid`（同账号跨地域多行时唯一，可钉住地域），
+   * 无 uid 登录为文件名。 */
+  const codebuddyRegionOptions = (region: CodebuddyAccountRegion) =>
+    codebuddyAccounts.filter((account) => account.region === region
+      && (!account.autoResolved || (form !== null && account.value === form.codebuddyAccount[region])));
+  /** 悬空值兜底：该地域所选的账号不在它的下拉选项里（如该账号已登出，或指向损坏的
+   * 登录文件）时补占位项，保证 select 值不悬空；运行期该地域已回退 auto，用户可改选。 */
+  const codebuddyAccountMissing = (region: CodebuddyAccountRegion) => form !== null
+    && form.codebuddyAccount[region] !== "auto"
+    && !codebuddyRegionOptions(region).some((account) => account.value === form.codebuddyAccount[region]);
+  /** 是否显示该地域的下拉：该地域有登录，或当前为它显式选了账号。 */
+  const showCodebuddyRegion = (region: CodebuddyAccountRegion) =>
+    codebuddyAccounts.some((account) => account.region === region)
+    || (form !== null && form.codebuddyAccount[region] !== "auto");
+  /** 各地域 auto 项展示「auto 规则此刻在该地域命中的登录」（该地域最近刷新），与
+   * 当前是否锁定无关——不能用 codebuddyAccountLabel：那是单值的当前命中账号，按地域
+   * 选择后无法代表各地域。无有效登录时只显示模式文案。 */
+  const codebuddyAutoAccountLabel = (region: CodebuddyAccountRegion) =>
+    codebuddyAccounts.find((account) => account.region === region && account.autoResolved)?.label;
+  /** 无法读取、判定不出地域的登录文件：进不了任何地域的下拉，单独列出一行提示（对应
+   * CLI --switch 菜单末尾的只读项），保证损坏文件仍可见。 */
+  const codebuddyUnreadableLogins = codebuddyAccounts.filter((account) => account.region === undefined && account.broken);
+  /** 是否显示按地域的账号选择区（下拉、说明与不可读登录提示）。新后端的有效登录条目一律
+   * 带地域；旧后端下发的条目没有地域（前后端版本错位的短暂窗口），此时整块不显示，
+   * 也因此不会提交账号选择。 */
+  const showCodebuddyAccountSelects = !codebuddyAccounts.some((account) => !account.broken && account.region === undefined);
+  const codebuddyRegionLabels: Record<CodebuddyAccountRegion, string> = {
+    cn: t("config:codebuddyAccountRegionCn"),
+    intl: t("config:codebuddyAccountRegionIntl"),
+  };
   /** 各兼容端下按前缀分组的排除模型输入框；条目只填模型名，前缀由网关保存时补全。 */
   const excludedDisabled = phase === "saving" || phase === "restarting" || phase === "confirm";
   const renderExcludedGroups = (endpoint: ExcludedModelGroup["endpoint"]): React.ReactNode => {
@@ -291,8 +317,10 @@ export function ConfigPage({
       }
       if (formSnapshot.zcode !== config.editable.zcode) changes.zcode = formSnapshot.zcode;
       if (formSnapshot.codebuddy !== config.editable.codebuddy) changes.codebuddy = formSnapshot.codebuddy;
-      if (formSnapshot.codebuddyAccount !== (config.editable.codebuddyAccount ?? "auto")) {
-        changes.codebuddyAccount = formSnapshot.codebuddyAccount;
+      if (CODEBUDDY_ACCOUNT_REGIONS.some((region) =>
+        formSnapshot.codebuddyAccount[region] !== (config.editable.codebuddyAccount?.[region] ?? "auto"))) {
+        // 整体提交两地选择（未改动的地域原样回传），服务端按地域落值并校验。
+        changes.codebuddyAccount = { ...formSnapshot.codebuddyAccount };
       }
       if (formSnapshot.qoder !== config.editable.qoder) changes.qoder = formSnapshot.qoder;
       if (formSnapshot.agy !== config.editable.agy) changes.agy = formSnapshot.agy;
@@ -537,38 +565,62 @@ export function ConfigPage({
                           />
                           <span className="slider" />
                         </label>
-                        {/* 账号切换下拉：与 CLI codebuddy --switch 写同一 codebuddyAccount 字段。
-                            auto 项折叠当前命中登录（后端标 autoResolved），损坏登录不可选，
-                            锁定文件缺失时补占位项，保证当前值始终可见可切。 */}
-                        <select
-                          className="input-text codebuddy-account-select"
-                          aria-label={t("config:labelCodebuddyAccount")}
-                          value={form.codebuddyAccount}
-                          disabled={excludedDisabled}
-                          onChange={(event) => setForm({ ...form, codebuddyAccount: event.target.value })}
-                        >
-                          {/* auto 置顶，显示时先标明自动模式，再附上当前命中的账号。 */}
-                          <option value="auto">
-                            {codebuddyAutoAccountLabel
-                              ? `${t("config:codebuddyAccountAuto")}(${codebuddyAutoAccountLabel})`
-                              : t("config:codebuddyAccountAuto")}
-                          </option>
-                          {codebuddyAccountOptions.map((account) => (
-                            <option key={account.value} value={account.value} disabled={account.broken}>
-                              {account.broken
-                                ? `${account.label}${t("config:codebuddyAccountBroken")}`
-                                : account.label}
-                            </option>
-                          ))}
-                          {codebuddyAccountMissing && (
-                            <option value={form.codebuddyAccount}>
-                              {t("config:codebuddyAccountMissingFile", { value: form.codebuddyAccount })}
-                            </option>
-                          )}
-                        </select>
+                        {/* 账号切换下拉：与 CLI codebuddy --switch 写同一 codebuddyAccount 字段，
+                            国内 / 国际两个地域分别选择、互不影响。每个地域的 auto 项折叠该地域
+                            当前命中的登录（后端按地域标 autoResolved），损坏登录不进下拉，所选
+                            账号已不存在时补占位项，保证当前值始终可见可切。 */}
+                        {showCodebuddyAccountSelects && (
+                          <div className="codebuddy-account-selects">
+                            {CODEBUDDY_ACCOUNT_REGIONS.filter(showCodebuddyRegion).map((region) => (
+                              <label key={region} className="codebuddy-account-field">
+                                <span className="codebuddy-account-region">{codebuddyRegionLabels[region]}</span>
+                                <select
+                                  className="input-text codebuddy-account-select"
+                                  aria-label={`${t("config:labelCodebuddyAccount")} (${codebuddyRegionLabels[region]})`}
+                                  value={form.codebuddyAccount[region]}
+                                  disabled={excludedDisabled}
+                                  onChange={(event) => setForm({
+                                    ...form,
+                                    codebuddyAccount: { ...form.codebuddyAccount, [region]: event.target.value },
+                                  })}
+                                >
+                                  {/* auto 置顶，显示时先标明自动模式，再附上该地域当前命中的账号。 */}
+                                  <option value="auto">
+                                    {codebuddyAutoAccountLabel(region)
+                                      ? `${t("config:codebuddyAccountAuto")}(${codebuddyAutoAccountLabel(region)})`
+                                      : t("config:codebuddyAccountAuto")}
+                                  </option>
+                                  {codebuddyRegionOptions(region).map((account) => (
+                                    <option key={account.value} value={account.value} disabled={account.broken}>
+                                      {account.broken
+                                        ? `${account.label}${t("config:codebuddyAccountBroken")}`
+                                        : account.label}
+                                    </option>
+                                  ))}
+                                  {codebuddyAccountMissing(region) && (
+                                    <option value={form.codebuddyAccount[region]}>
+                                      {t("config:codebuddyAccountMissingFile", { value: form.codebuddyAccount[region] })}
+                                    </option>
+                                  )}
+                                </select>
+                              </label>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <p className="field-desc">{t("config:descCodebuddy")}</p>
-                      <p className="field-desc">{t("config:descCodebuddyAccount")}</p>
+                      {showCodebuddyAccountSelects && (
+                        <>
+                          <p className="field-desc">{t("config:descCodebuddyAccount")}</p>
+                          {codebuddyUnreadableLogins.length > 0 && (
+                            <p className="field-desc">
+                              {t("config:codebuddyUnreadableLogins", {
+                                files: codebuddyUnreadableLogins.map((account) => account.label).join(", "),
+                              })}
+                            </p>
+                          )}
+                        </>
+                      )}
                       {!config.detected.codebuddy && (
                         <p className="field-desc zcode-disabled-hint">{t("config:codebuddyMissingHint")}</p>
                       )}

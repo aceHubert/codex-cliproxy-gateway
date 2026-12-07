@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { runCli } from "../apps/gateway/src/cli.ts";
 import { GATEWAY_CONFIG_VERSION } from "../apps/gateway/src/config.ts";
 import test from "./host-test.ts";
+import { withIsolatedHome } from "./isolated-home.ts";
 
 async function captureRuns(argGroups: string[][]): Promise<string[]> {
   const printed: string[] = [];
@@ -58,7 +59,10 @@ test("-h consumed as an option value does not trigger the usage shortcut", async
 });
 
 test("config --codex-static-catalog passes the option whitelist", async () => {
-  // 白名单放行后由取值校验接住非法值：报 expects on or off 而不是 Unknown option，
-  // 且校验发生在读取安装状态之前，未隔离 HOME 也安全。
-  await assert.rejects(() => runCli(["config", "--codex-static-catalog", "banana"]), /--codex-static-catalog expects on or off/);
+  // 白名单放行后由取值校验接住非法值：报 expects on or off 而不是 Unknown option。
+  // runCli 的前置配置同步（同步默认实例的 config.json）早于这条取值校验，必须隔离 HOME，
+  // 否则这次注定失败的调用也会改动真实的默认安装。
+  await withIsolatedHome(async () => {
+    await assert.rejects(() => runCli(["config", "--codex-static-catalog", "banana"]), /--codex-static-catalog expects on or off/);
+  });
 });

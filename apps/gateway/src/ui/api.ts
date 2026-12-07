@@ -42,6 +42,9 @@ export interface ExcludedModelGroup {
   prefixes: string[];
 }
 
+/** CodeBuddy 账号选择的地域：国内（cn）与国际（intl），与模型 slug 的地域前缀一致。 */
+export type CodebuddyAccountRegion = "cn" | "intl";
+
 /** CodeBuddy 认证目录内的一条登录（下拉选项）：只含账号标识与展示标签，无凭据。 */
 export interface CodebuddyAccountOption {
   /** 选择控件的值：`profile:uid`（可钉住地域/产品，同账号跨地域多行时唯一）；
@@ -49,11 +52,14 @@ export interface CodebuddyAccountOption {
   value: string;
   /** 账号 uid（无 uid 的旧客户端登录为空串）。 */
   uid: string;
+  /** 该登录所属的地域；损坏/未知域名的登录无法判定，缺省（不进地域下拉）。 */
+  region?: CodebuddyAccountRegion;
   file: string;
   label: string;
   /** 损坏/未知域名的登录不可被选中。 */
   broken: boolean;
-  /** auto 规则当前命中的登录：折叠进 auto 选项，不单独列出（与 CLI --switch 菜单一致）。 */
+  /** auto 规则当前在该地域命中的登录（该地域最近刷新）：折叠进该地域的 auto 选项，
+   * 不单独列出（与 CLI --switch 菜单一致）。 */
   autoResolved: boolean;
 }
 
@@ -61,8 +67,9 @@ export interface UiConfig {
   editable: {
     zcode: boolean;
     codebuddy: boolean;
-    /** CodeBuddy 凭据选择（规范值："auto" 或账号 uid），下拉切换的绑定值。 */
-    codebuddyAccount: string;
+    /** CodeBuddy 各地域的凭据选择（规范值："auto" 或账号选择值）：国内 / 国际两个下拉
+     * 的绑定值，互相独立。 */
+    codebuddyAccount: Record<CodebuddyAccountRegion, string>;
     qoder: boolean;
     agy: boolean;
     /** OpenCode Zen 免费模型入口（公共鉴权，无本机凭据依赖）。 */
@@ -118,8 +125,9 @@ export interface UiConfigChanges {
   selectedModels?: string[];
   zcode?: boolean;
   codebuddy?: boolean;
-  /** CodeBuddy 凭据选择："auto" 或账号 uid（与 CLI codebuddy --switch 同一语义）。 */
-  codebuddyAccount?: string;
+  /** CodeBuddy 各地域的凭据选择（与 CLI codebuddy --switch 同一语义）：每个地域 "auto"
+   * 或账号选择值；未提交的地域按 auto 落值。 */
+  codebuddyAccount?: Partial<Record<CodebuddyAccountRegion, string>>;
   qoder?: boolean;
   agy?: boolean;
   opencodeZen?: boolean;

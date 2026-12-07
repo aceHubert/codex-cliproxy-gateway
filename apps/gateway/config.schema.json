@@ -149,9 +149,30 @@
       "default": true
     },
     "codebuddyAccount": {
-      "description": "CodeBuddy/WorkBuddy 凭据选择：值为 profile 作用域的账号 uid（如 cn-cli:<uid>）时锁定该账号在该地域/产品下的最新登录（CLI 刷新换文件后无需重选，地域钉住）；值为裸 uid 时跟随该账号最近刷新的登录；\"auto\" 或缺省按最近刷新的登录自动选取并随客户端切换跟随。历史 .info 文件名值读取时按同账号同 profile 最新登录解析。账号不存在时运行期回退 auto，不改写配置。切换入口：Web UI 配置页下拉或 codebuddy --switch。",
-      "type": "string",
-      "pattern": "^(auto|[^/\\\\]+)$"
+      "description": "CodeBuddy/WorkBuddy 凭据选择，按地域（cn / intl）独立：对象 { \"cn\": …, \"intl\": … }，每个地域的值为 \"auto\"（跟随该地域最近刷新的登录）或账号选择值（profile 作用域的账号 uid，如 cn-cli:<uid>，锁定该账号在该地域/产品下的最新登录，CLI 刷新换文件后无需重选；无 uid 的旧客户端登录为 .info 文件名），只作用于该地域，另一地域不受影响；缺省即 \"auto\"。账号不存在时运行期回退 auto，不改写配置。历史单值字符串读取时自动归位为对象：锁定的账号归入它所属的地域，未配置的另一地域为 auto。切换入口：Web UI 配置页下拉或 codebuddy --switch（均按地域分别选择）。",
+      "anyOf": [
+        {
+          "description": "历史单值形态（读取时自动升级为按地域对象）。",
+          "type": "string",
+          "pattern": "^(auto|[^/\\\\]+)$"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cn": {
+              "description": "国内地域的凭据选择：\"auto\" 或该地域的账号选择值。",
+              "type": "string",
+              "pattern": "^(auto|[^/\\\\]+)$"
+            },
+            "intl": {
+              "description": "国际地域的凭据选择：\"auto\" 或该地域的账号选择值。",
+              "type": "string",
+              "pattern": "^(auto|[^/\\\\]+)$"
+            }
+          }
+        }
+      ]
     },
     "codebuddyRegion": {
       "description": "(deprecated) 已由 codebuddyAccount 取代；读取时旧值自动迁移为 codebuddyAccount=\"auto\"，命令前置同步会移除该键。",

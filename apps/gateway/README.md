@@ -253,7 +253,7 @@ agent-proxy config --log off
 | `--max-request-logs N` | 请求日志目录最多保留的文件数，`0` 表示不限。 |
 | `--max-log-size SIZE` | 主日志大小上限，支持 `512KB`、`10MB`、`1M`；`0` 表示不限。 |
 | `--zcode on\|off` | 开关 ZCode 模型，缺省开启。 |
-| `--codebuddy on\|off` | 开关 CodeBuddy/WorkBuddy 模型，缺省开启；账号使用 `agent-proxy codebuddy --switch`。 |
+| `--codebuddy on\|off` | 开关 CodeBuddy/WorkBuddy 模型，缺省开启；账号使用 `agent-proxy codebuddy --switch` 按地域分别选择。 |
 | `--qoder on\|off` | 开关本机 Qoder 模型，缺省开启；支持国际版与国内版。 |
 | `--agy on\|off` | 开关本机 Antigravity（`agy/`）模型，缺省开启。 |
 | `--opencode-zen on\|off` | 开关 OpenCode Zen 模型，缺省开启。 |
@@ -261,6 +261,25 @@ agent-proxy config --log off
 
 五类 agent 的缺失开关按 `true` 读取；已有 `false` 保持关闭。开启只作用于已装配
 的插件，不创建登录凭据。没有登录或可用模型目录时，先检查对应客户端与网关诊断。
+
+### CodeBuddy/WorkBuddy 账号选择
+
+`codebuddyAccount` 按地域（国内 `cn`、国际 `intl`）分别选择，互不影响：
+
+```json
+{ "codebuddyAccount": { "cn": "auto", "intl": "intl-cli:<uid>" } }
+```
+
+每个地域的值为 `auto`（跟随该地域最近刷新的登录，随客户端切换自动跟随）或账号选择值
+（`profile:uid`，如 `cn-cli:<uid>`，固定使用该账号在该地域的最新登录，CLI 重新登录后
+无需重选；无 uid 的旧客户端登录为 `.info` 文件名）。缺省即两地 `auto`；所选账号不存在时
+该地域回退 `auto` 并告警一次，不改写配置。
+
+切换入口是 `agent-proxy codebuddy --switch` 或 Web 配置界面的两个地域下拉。`--switch` 在
+一次会话里依次为每个有登录的地域各出一页箭头菜单，光标停在该地域当前的选择上，直接回车
+即保持不变；全部确认后一次写盘、只重启一次。任一页按 Esc 取消整次会话，不保存任何改动。历史单值字符串（`"auto"`、`"cn-cli:<uid>"` 等）在下一次
+执行命令时自动升级为按地域对象：锁定的账号归入它所属的地域，另一地域为 `auto`，
+审计记为 `codebuddyAccount (single -> per region)`。
 
 ## 服务管理与卸载
 
@@ -326,7 +345,8 @@ CODEX_CLIPROXY_UI_SERVICE=1 agent-proxy web
 - **ZCode 或 CodeBuddy/WorkBuddy 模型不可用**：
   确认对应客户端已登录、开关已开启。
   CodeBuddy 提示地域无凭据时，运行 `agent-proxy codebuddy --switch`
-  确认当前锁定的账号及其地域，或切回 `auto`。
+  分别查看国内、国际各自选定的账号，把提示的地域切回 `auto` 或改选该地域的其他登录；
+  一个地域的选择不影响另一个地域。
 - **无法打开 Web 界面**：重新运行 `agent-proxy web`；
   若提示后台界面占用端口，先运行 `web --stop`。
 - **手动改了配置但未生效**：修改网关配置后重启网关，

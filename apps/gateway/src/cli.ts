@@ -51,9 +51,11 @@ import { requestLogDir } from "./request-log.ts";
 import { ensureUiToken, isLoopbackHost, startWebUiServer, webUiContextForInstance, webUiPort } from "./webui.ts";
 export { parseMaxLogSize, parseMaxRequestLogs } from "./config-update.ts";
 import {
+  codebuddyRegionAccounts,
   defaultAuthDirectory,
   listCodebuddyAccounts,
-  resolveCodebuddyAccountFile,
+  resolveCodebuddyAutoFiles,
+  upgradeLegacyCodebuddyAccount, type CodebuddyAccountConfig, type CodebuddyAccountRegion,
 } from "@agent-proxy/codebuddy/credentials";
 import { stopCodexAppServers } from "./app-server.ts";
 import {
@@ -64,6 +66,7 @@ import {
   plistServiceLabel,
   reloadLaunchAgent,
   removeLegacyLaunchAgents,
+  resolveStableBunPath,
   restartLaunchAgent,
   startLaunchAgent,
   startWebUiLaunchAgent,
@@ -256,10 +259,11 @@ Config:
   options may be combined; every change restarts the gateway automatically
 
 CodeBuddy:
-  codebuddy --switch    pick the CodeBuddy/WorkBuddy account with the arrow
-                        keys; auto (listed first, the default) follows the
-                        most recently refreshed login, so that login is not
-                        listed again
+  codebuddy --switch    pick the CodeBuddy/WorkBuddy account for each region (CN, Intl)
+                        in one arrow-key session; press Enter to keep a region's
+                        current choice. Changes are saved once at the end.
+                        Each region lists its own auto entry (the default), which
+                        follows the most recently refreshed login of that region
 
 Routing:
   cliproxy/*  -> CLIProxyAPI; prefix stripped and auth replaced
@@ -1147,9 +1151,16 @@ async function installCurrent(options: CliOptions, completeMigration?: () => voi
     }
 
     const cliPath = fs.realpathSync(process.argv[1]);
+    const resolvedBun = resolveStableBunPath();
+    if (resolvedBun.volatile) {
+      console.warn(
+        `WARNING: LaunchAgent uses version-managed bun path (${resolvedBun.path}); `
+        + `upgrading your version manager may break service restarts until you rerun "agent-proxy install --yes".`,
+      );
+    }
     launchTouched = true;
     installLaunchAgent({
-      bunPath: process.execPath,
+      bunPath: resolvedBun.path,
       cliPath,
       configPath: paths.gatewayConfig,
       codexHome: paths.codexHome,
@@ -1873,8 +1884,9 @@ async function ensureGatewayRunning(paths: ResolvedPaths, config: GatewayConfig)
 
 /** 经 LaunchAgent 拉起（或重启后拉起）Web UI，并等待端口就绪。 */
 async function startWebUiService(paths: ResolvedPaths, config: GatewayConfig): Promise<void> {
+  const resolvedBun = resolveStableBunPath();
   startWebUiLaunchAgent(paths.webUiLaunchAgent, {
-    bunPath: process.execPath,
+    bunPath: resolvedBun.path,
     cliPath: fs.realpathSync(process.argv[1]),
     codexHome: paths.codexHome,
     logPath: webUiLogPath(paths),
@@ -1989,27 +2001,51 @@ export interface CodebuddyAccountSwitchDependencies {
   interactive?: boolean;
   /** 按键源；缺省打开 raw mode 从 stdin 读取。 */
   keySource?: SelectKeySource;
+  /** 当前配置的 codebuddyAccount（按地域对象或历史单值字符串）；菜单据此标出各地域的
+   * 当前选择。缺省视为两地 auto。 */
+  currentAccount?: CodebuddyAccountConfig;
 }
 
+const CODEBUDDY_REGION_NAMES: Record<CodebuddyAccountRegion, string> = { cn: "CN", intl: "Intl" };
+
+/** `codebuddy --switch` 里对一个地域的确认选择：值即写入配置的选择值。 */
+export interface CodebuddyAccountChoice {
+  region: CodebuddyAccountRegion;
+  /** 写入配置的选择值："auto" 或账号选择值（`profile:uid`，无 uid 登录为 .info 文件名）。 */
+  account: string;
+}
+
+/** 某个地域的一页账号菜单。 */
+interface AccountMenuPage {
+  region: CodebuddyAccountRegion;
+  items: AccountMenuItem[];
+}
+
+/** 账号菜单项：一页里的一条可选目标（auto 或具体登录）。 */
 interface AccountMenuItem {
-  /** 写入配置的值：`"auto"` 或 `.info` 文件名。 */
+  /** 写入配置的选择值："auto" 或账号选择值。 */
   value: string;
   label: string;
-  /** 损坏的登录只展示不可选。 */
+  /** 是否为该地域当前的生效选择。 */
+  current: boolean;
+  /** 是否可用光标选中；损坏登录只展示不可选。 */
   selectable: boolean;
 }
 
 /**
- * 箭头菜单选择 CodeBuddy/WorkBuddy 账号（顶层 `codebuddy --switch` 的交互部分；
- * config 只管开关）。auto 置顶并标出它此刻命中的登录；该登录不再单独列出
- * （选它与选 auto 等价，而 auto 还能随客户端切换账号自动跟随）。返回 `"auto"` 或
- * 选中的账号选择值（`profile:uid`，无 uid 登录为文件名）；Esc/q/Ctrl-C/EOF 取消
- * 返回 undefined，绝不写配置。
- * 非交互终端抛错；不做选择时网关缺省即 auto。
+ * 箭头菜单按地域选择 CodeBuddy/WorkBuddy 账号（顶层 `codebuddy --switch` 的交互部分；
+ * config 只管开关）。一次会话依次为每个有登录的地域各出一页（国内 CN 在前、国际 Intl
+ * 在后）：光标停在该地域当前的生效选择上，回车即保持不变，改选后回车进入下一页；最后
+ * 一页确认后返回全部地域的选择，由调用方统一写盘、只重启一次。每页的 auto 项标出它此刻
+ * 在该地域命中的登录；该登录不再单独列出（选它与选 auto 等价，而 auto 还能随客户端切换
+ * 账号自动跟随），除非它是当前显式锁定的账号。当前锁定的账号已不在登录列表（登出）时
+ * 补一条「保持现状」项并让光标停在那里，直接回车不会把这个地域改写成 auto。
+ * 任一页 Esc/q/Ctrl-C/EOF 取消整次会话并返回 undefined（包括此前各页已确认的选择），
+ * 绝不写配置。非交互终端抛错；不做选择时网关缺省即 auto。
  */
 export async function promptCodebuddyAccountSelection(
   dependencies: CodebuddyAccountSwitchDependencies = {},
-): Promise<string | undefined> {
+): Promise<CodebuddyAccountChoice[] | undefined> {
   const interactive = dependencies.interactive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
   if (!interactive) {
     throw new Error(
@@ -2022,60 +2058,97 @@ export async function promptCodebuddyAccountSelection(
     console.log("No CodeBuddy/WorkBuddy logins found (.info); sign in at the desktop app or CLI first.");
     return undefined;
   }
-  // auto 此刻命中的登录（按 auto 规则、不看当前配置）折进 auto 项，不再单独可选。
-  const resolved = resolveCodebuddyAccountFile(authDirectory, "auto");
-  const current = entries.find((entry) => entry.file === resolved);
-  const items: AccountMenuItem[] = [
-    {
+  // 各地域 auto 此刻命中的登录（按该地域 auto 规则，不看当前配置）折进该地域的 auto 项。
+  const autoFiles = resolveCodebuddyAutoFiles(authDirectory);
+  const current = codebuddyRegionAccounts(authDirectory, dependencies.currentAccount);
+  const pages: AccountMenuPage[] = [];
+  for (const region of ["cn", "intl"] as const) {
+    const regionEntries = entries.filter((entry) => entry.region === region);
+    if (regionEntries.length === 0) continue;
+    const items: AccountMenuItem[] = [];
+    const autoEntry = regionEntries.find((entry) => entry.file === autoFiles[region]);
+    items.push({
       value: "auto",
-      label: current ? `Auto(${current.label})` : "Auto",
+      label: autoEntry ? `Auto(${autoEntry.label})` : "Auto",
+      current: current[region] === "auto",
       selectable: true,
-    },
-    ...entries
-      .filter((entry) => entry.file !== resolved)
-      .map((entry) => ({
-        // 锁定值 = profile 作用域的账号值（`cn-cli:<uid>`）：同账号跨地域多行时值
-        // 唯一且可钉住地域；无 uid 的旧客户端登录退回文件名。
+    });
+    for (const entry of regionEntries) {
+      // 锁定值 = 账号选择值（`cn-cli:<uid>`，无 uid 登录退回文件名）。auto 命中的登录
+      // 不再单独可选；当前显式锁定它的地域仍保持可选（可重新选中它）。
+      if (entry.file === autoFiles[region] && current[region] !== entry.value) continue;
+      items.push({
         value: entry.value,
         label: entry.broken ? `${entry.label} (unusable)` : entry.label,
+        current: current[region] === entry.value,
         selectable: !entry.broken,
-      })),
-  ];
-  // 整块重绘：上移 N 行后逐行擦除再写，列表不随按键滚屏。
-  const render = (cursor: number, redraw: boolean): void => {
-    const lines = items.map((item, index) => `${index === cursor ? ">" : " "} ${item.label}`);
-    lines.push("  ↑/↓ move · Enter select · Esc cancel");
-    process.stdout.write(`${redraw ? `\x1b[${lines.length}A` : ""}${lines.map((line) => `\x1b[2K${line}\n`).join("")}`);
-  };
-  console.log("Select the CodeBuddy/WorkBuddy account:");
+      });
+    }
+    // 当前锁定的账号已不在登录列表（登出）：补一条「保持现状」项并让光标停在它上面，
+    // 保证当前选择可见，直接回车也不会把这个地域改写成 auto（运行期仍回退 auto，账号
+    // 重新登录后恢复锁定）。
+    if (current[region] !== "auto" && !regionEntries.some((entry) => entry.value === current[region])) {
+      items.push({
+        value: current[region],
+        label: `${current[region]} (login not found; falls back to auto)`,
+        current: true,
+        selectable: true,
+      });
+    }
+    pages.push({ region, items });
+  }
+  // 无法判定地域的损坏登录进不了任何地域的菜单：单独列一行只读提示，保证损坏文件仍可见。
+  const unreadable = entries.filter((entry) => entry.region === undefined);
+  if (unreadable.length > 0) {
+    console.log(`Unreadable logins (not selectable): ${unreadable.map((entry) => `${entry.label} (unusable)`).join(", ")}`);
+  }
   const keySource = dependencies.keySource ?? openRawKeySource();
-  let cursor = 0;
   process.stdout.write("\x1b[?25l");
   try {
-    render(cursor, false);
-    for (;;) {
-      const key = await keySource.read();
-      if (key === "cancel") return undefined;
-      if (key === "enter") return items[cursor].value;
-      if (key !== "up" && key !== "down") continue;
-      // 跳过不可选项，到顶/到底停住不环绕。
-      const step = key === "up" ? -1 : 1;
-      let next = cursor + step;
-      while (next >= 0 && next < items.length && !items[next].selectable) next += step;
-      if (next < 0 || next >= items.length) continue;
-      cursor = next;
-      render(cursor, true);
+    const choices: CodebuddyAccountChoice[] = [];
+    for (const [index, page] of pages.entries()) {
+      const following = pages.slice(index + 1).map((next) => CODEBUDDY_REGION_NAMES[next.region]);
+      console.log(`Select the CodeBuddy/WorkBuddy account for ${CODEBUDDY_REGION_NAMES[page.region]}`
+        + `${pages.length === 1 ? "" : ` (step ${index + 1} of ${pages.length})`} (* = current):`);
+      // 光标停在该地域当前的生效选择上：直接回车即保持不变。
+      let cursor = Math.max(0, page.items.findIndex((item) => item.current && item.selectable));
+      // 整块重绘：上移 N 行后逐行擦除再写，列表不随按键滚屏；下一页接在上一页下方。
+      const render = (redraw: boolean): void => {
+        const lines = page.items.map((item, at) => `${at === cursor ? ">" : " "} ${item.current ? "*" : " "}${item.label}`);
+        lines.push(following.length === 0
+          ? "  ↑/↓ move · Enter confirm and save · Esc cancel (nothing saved)"
+          : `  ↑/↓ move · Enter confirm (next: ${following.join(", ")}) · Esc cancel (nothing saved)`);
+        process.stdout.write(`${redraw ? `\x1b[${lines.length}A` : ""}${lines.map((line) => `\x1b[2K${line}\n`).join("")}`);
+      };
+      render(false);
+      for (;;) {
+        const key = await keySource.read();
+        if (key === "cancel") return undefined;
+        if (key === "enter") {
+          const item = page.items[cursor];
+          if (item === undefined) continue;
+          choices.push({ region: page.region, account: item.value });
+          break;
+        }
+        if (key !== "up" && key !== "down") continue;
+        // 到顶/到底停住不环绕。
+        const next = cursor + (key === "up" ? -1 : 1);
+        if (next < 0 || next >= page.items.length) continue;
+        cursor = next;
+        render(true);
+      }
     }
+    return choices;
   } finally {
     process.stdout.write("\x1b[?25h");
     keySource.close();
   }
 }
 
-function codebuddyAccountApplied(account: string): string {
+function codebuddyAccountApplied(region: CodebuddyAccountRegion, account: string): string {
   return account === "auto"
-    ? "CodeBuddy account set to auto (follows the most recently refreshed login)."
-    : `CodeBuddy account locked to ${account}.`;
+    ? `CodeBuddy ${CODEBUDDY_REGION_NAMES[region]} account set to auto (follows the most recently refreshed ${region} login).`
+    : `CodeBuddy ${CODEBUDDY_REGION_NAMES[region]} account locked to ${account}.`;
 }
 
 /**
@@ -2158,7 +2231,9 @@ async function configCommand(options: CliOptions): Promise<void> {
       ...(config.zcode === true && !zcodeActive ? { zcodeConfigured: true } : {}),
       codebuddy: codebuddyActive,
       ...(config.codebuddy === true && !codebuddyActive ? { codebuddyConfigured: true } : {}),
-      codebuddyAccount: config.codebuddyAccount ?? "auto",
+      // 各地域的凭据选择（命令前置同步已把历史单值字符串升级为按地域对象；缺省即
+      // 两地 auto）。
+      codebuddyAccount: config.codebuddyAccount ?? { cn: "auto", intl: "auto" },
       qoder: qoderActive,
       ...(config.qoder === true && !qoderActive ? { qoderConfigured: true } : {}),
       agy: agyActive,
@@ -2264,9 +2339,11 @@ async function configCommand(options: CliOptions): Promise<void> {
 }
 
 /**
- * 顶层 `codebuddy --switch`：CodeBuddy 账号选择的唯一入口（config 只管开关），
- * 复用 config 的写盘管线（校验→写盘→state 同步→审计→失效目录缓存→重启）。
- * 取消、选择未变或非交互终端都不写配置；缺省即 auto。dependencies 供测试注入按键源。
+ * 顶层 `codebuddy --switch`：CodeBuddy 账号选择的唯一入口（config 只管开关），按地域
+ * 分别选择。一次会话依次确认每个有登录的地域，全部确认后复用 config 的写盘管线
+ * （校验→写盘→state 同步→审计→失效目录缓存→重启）一次写盘、只重启一次。
+ * 取消、各地域的选择都未变或非交互终端都不写配置；缺省即 auto。
+ * dependencies 供测试注入按键源与认证目录。
  */
 export async function codebuddyCommand(dependencies: CodebuddyAccountSwitchDependencies = {}): Promise<void> {
   requireMacOS();
@@ -2274,20 +2351,30 @@ export async function codebuddyCommand(dependencies: CodebuddyAccountSwitchDepen
   if (!fs.existsSync(paths.gatewayConfig)) throw new Error("Gateway is not installed");
   const config = loadGatewayConfig(paths.gatewayConfig);
   const auditBefore: Record<string, unknown> = { ...config } as unknown as Record<string, unknown>;
-  const selection = await promptCodebuddyAccountSelection(dependencies);
-  if (selection === undefined) {
+  // 菜单与写盘共用同一认证目录与「各地域生效选择」：历史单值字符串在此按账号归属
+  // 地域归位（锁定的账号归入它的地域，另一地域 auto），写盘时随之落成按地域对象。
+  const authDirectory = dependencies.authDirectory ?? defaultAuthDirectory(paths.home);
+  const current = codebuddyRegionAccounts(authDirectory, config.codebuddyAccount);
+  const choices = await promptCodebuddyAccountSelection({
+    ...dependencies, authDirectory, currentAccount: config.codebuddyAccount,
+  });
+  if (choices === undefined) {
     console.log("CodeBuddy account switch cancelled; no account change was saved.");
     return;
   }
-  // 缺省值与显式 auto 等价；仅实际选择值变化时才写盘、清缓存并重启。
-  if (selection === (config.codebuddyAccount ?? "auto")) {
+  // 缺省值与显式 auto 等价；一次会话可以同时改多个地域，但只有实际选择值变化的地域才算变更。
+  const changed = choices.filter(({ region, account }) => account !== current[region]);
+  if (changed.length === 0) {
     console.log("CodeBuddy account unchanged; nothing to save.");
     return;
   }
-  config.codebuddyAccount = selection;
-  await writeConfigAndRestart(paths, config, auditBefore, "codebuddy --switch", [
-    codebuddyAccountApplied(selection),
-  ], { invalidateModels: true });
+  // 只改这次确认变化的地域，其余地域保持各自的生效选择；全部改动一次落盘。
+  config.codebuddyAccount = {
+    ...current,
+    ...Object.fromEntries(changed.map(({ region, account }) => [region, account])),
+  };
+  await writeConfigAndRestart(paths, config, auditBefore, "codebuddy --switch",
+    changed.map(({ region, account }) => codebuddyAccountApplied(region, account)), { invalidateModels: true });
 }
 
 async function controlGateway(
@@ -2387,11 +2474,23 @@ export function syncGatewayConfigFile(paths: ResolvedPaths, configFile = paths.g
       dirty = true;
     }
   }
-  // codebuddyAccount 的历史哨兵 "default" 已改名 "auto"：读取归一（migrateLegacyConfig）
-  // 已把内存值改好，这里让文件跟着改写并记审计，避免旧值被 validateCodebuddyConfig 拒绝。
-  if (before.codebuddyAccount === "default") {
-    explicitChanges.push({ field: "codebuddyAccount (default -> auto)", before: "default", after: "auto" });
-    dirty = true;
+  // codebuddyAccount 的历史单值字符串自动升级为按地域对象："auto" 与历史哨兵
+  // "default" 归一为两地 auto；锁定的账号归入它所属的地域，未配置的另一地域为 auto
+  // （读取归一 migrateLegacyConfig 已把 "default" 改成 "auto"）。裸 uid / 历史 .info
+  // 文件名的归属地域取决于账号当前登录，账号不存在时无法判定，保留原字符串（运行期
+  // 按历史单值语义处理：告警一次并回落 auto，账号重新登录后下一次同步再升级）。
+  if (typeof before.codebuddyAccount === "string") {
+    const legacy = before.codebuddyAccount;
+    const upgraded = upgradeLegacyCodebuddyAccount(defaultAuthDirectory(paths.home), legacy);
+    if (upgraded !== undefined) {
+      explicitChanges.push({
+        field: legacy === "default" ? "codebuddyAccount (default -> auto)" : "codebuddyAccount (single -> per region)",
+        before: legacy,
+        after: upgraded,
+      });
+      current.codebuddyAccount = upgraded;
+      dirty = true;
+    }
   }
   // 固定路由字段（mountPath/prefix/officialBaseUrl/catalogPath）与 logDir 已过时：
   // 代码使用常量、派生文件与运行主目录 logs/，残留键同步时移除并记录审计。

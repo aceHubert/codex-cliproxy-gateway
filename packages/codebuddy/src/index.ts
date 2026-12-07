@@ -13,7 +13,7 @@ import {
   CodebuddyCredentialError,
   createCodebuddyCredentialCache,
   defaultAuthDirectory,
-  isCodebuddyAccountValue, type CodebuddyCredentialCache
+  validateCodebuddyAccountValue, type CodebuddyAccountConfig, type CodebuddyCredentialCache
 } from "./credentials.ts";
 import { buildCodebuddyChatHeaders, CODEBUDDY_AGENT_SYSTEM_PROMPT,createCodebuddyContexts } from "./request-context.ts";
 import { CodebuddyRequestError,translateCodebuddyRequest } from "./request.ts";
@@ -26,13 +26,16 @@ const isZcodeRecord = (value: unknown): value is Record<string, unknown> => Bool
 declare module "@agent-proxy/plugin-api" {
   interface AgentConfig {
     /**
-     * CodeBuddy/WorkBuddy 凭据选择：值为账号 uid（`profile:uid` 钉住地域、裸 uid
-     * 跟随同账号最新登录）或认证目录内的历史 `.info` 文件名时锁定该账号登录（锁定
-     * 值运行期不可用时回退 auto，不改写配置）；值为 "auto" 或缺省时按最近刷新的
-     * 登录自动选取并随客户端切换跟随。展示标签（昵称 <邮箱> / 地域）由 Web UI 实时
-     * 解析，不落配置。历史哨兵 "default" 读取时归一为 "auto"。
+     * CodeBuddy/WorkBuddy 凭据选择，按地域（cn / intl）独立：对象 `{ cn, intl }`，
+     * 每个地域的值为 "auto"（跟随该地域最近刷新的登录）或账号选择值（`profile:uid`
+     * 钉住该地域/产品下的账号；无 uid 的旧客户端登录为 .info 文件名），只作用于该
+     * 地域，另一地域不受影响；缺省即 "auto"。历史单值字符串（账号 uid、`profile:uid`、
+     * 历史 .info 文件名）读取时自动归位：锁定的账号归入它所属的地域，未配置的另一
+     * 地域为 auto。账号不存在时运行期回退 auto，不改写配置。展示标签（昵称 <邮箱> /
+     * 地域）由 Web UI 实时解析，不落配置。切换入口：Web UI 配置页下拉与
+     * codebuddy --switch，均按地域分别选择。
      */
-    codebuddyAccount?: string;
+    codebuddyAccount?: CodebuddyAccountConfig;
   }
 }
 
@@ -67,9 +70,7 @@ export interface CodebuddyDependencies {
 const DEFAULT_CATALOG_REFRESH_INTERVAL_MS = 16 * 60 * 1000;
 
 export function validateCodebuddyAccount(account: unknown): void {
-  if (account !== undefined && (typeof account !== "string" || !isCodebuddyAccountValue(account))) {
-    throw new Error("codebuddyAccount 必须是账号 uid、认证目录内的 .info 文件名或 auto");
-  }
+  validateCodebuddyAccountValue(account);
 }
 
 export function validateCodebuddyConfig(config: AgentConfig): void {
@@ -425,7 +426,7 @@ function buildCodebuddyAdapter(config: AgentConfig, dependencies: CodebuddyDepen
   };
 }
 export { getActiveAccount, withInstanceContext } from "./credentials.ts";
-export type { CodebuddyInstanceContext, CodebuddyRegion } from "./credentials.ts";
+export type { CodebuddyAccountConfig, CodebuddyAccountRegion, CodebuddyAccountSelection, CodebuddyInstanceContext, CodebuddyRegion } from "./credentials.ts";
 export { CODEBUDDY_RUNTIME_ARTIFACTS } from "./catalog.ts";
 
 export function createCodebuddyAdapter(config: AgentConfig, dependencies: CodebuddyDependencies = {}) {

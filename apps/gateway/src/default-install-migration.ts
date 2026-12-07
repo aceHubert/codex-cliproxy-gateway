@@ -3,7 +3,7 @@ import path from "node:path";
 import { hasLegacyCodexOwnership, migrateCodexOwnership, resolveInstalledCodexPaths, resolveLegacyServiceCodexPaths } from "./codex-ownership.ts";
 import { isJsonObject, mergeMissingConfig, migrateLegacyConfig } from "./config.ts";
 import { createApiKeyStore } from "./keychain.ts";
-import { prepareManagedWebUiMigration,type LaunchctlExecutor } from "./launchd.ts";
+import { prepareManagedWebUiMigration, resolveStableBunPath, type LaunchctlExecutor } from "./launchd.ts";
 import { DEFAULT_RUNTIME_DIRECTORY, LEGACY_RUNTIME_DIRECTORY, realPathOrResolve, resolvePaths,RUNTIME_HOME_ENV } from "./paths.ts";
 import { atomicWrite } from "./toml.ts";
 import type { ResolvedPaths } from "./types.ts";
@@ -215,7 +215,7 @@ export function prepareDefaultInstallMigration(
             legacyRuntimeHome: legacyPaths.runtimeHome,
             runtimeHome: paths.runtimeHome,
             cliPath: fs.realpathSync(process.argv[1]!),
-            bunPath: process.execPath,
+            bunPath: resolveStableBunPath().path,
           }, launchctlExecutor);
           restoreWebUi = migrateWebUi?.();
         }
