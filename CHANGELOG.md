@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.25.0 (2026-12-07)
+
+#### :rocket: New Feature
+* `agy`, `codebuddy`, `llm-bridge`, `opencode-zen`, `qoder`, `zcode`
+  * [#40](https://github.com/aceHubert/codex-cliproxy-gateway/pull/40) feat(bridge): 未声明工具调用纠错续轮与 CodeBuddy 账号按地域独立选择 ([@aceHubert](https://github.com/aceHubert))
+
+#### Committers: 1
+- Hubert X ([@aceHubert](https://github.com/aceHubert))
+
 ## v0.24.1 (2026-11-16)
 
 #### :bug: Bug Fix
