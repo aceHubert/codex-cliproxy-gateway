@@ -4,6 +4,7 @@ import {
   createChatCompletionsClientOutput,
   createGeminiClientOutput,
   createResponsesClientOutput,
+  createUndeclaredToolContinuationEvents,
   parseUpstreamEvents, type ToolIdentityMap
 } from "@agent-proxy/llm-bridge";
 import { mergeOpencodeZenGateTools, mergeOpencodeZenGateToolsResponses } from "./fingerprint.ts";
@@ -48,6 +49,15 @@ export interface OpencodeZenClientRenderOptions {
   tools?: ToolIdentityMap;
   signal?: AbortSignal;
   abort?: () => void;
+  /**
+   * 未声明工具纠错续轮：提供首次已发送的上游请求体与重发函数即启用；缺省保持
+   * 容错层「吞调用 + 公告」的旧行为。跨协议渲染（事件经容错层）均可接入；同协议
+   * 字节透传路径不经渲染器，不在本参数覆盖范围。
+   */
+  continuation?: {
+    body: Record<string, unknown>;
+    reinvoke(body: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
+  };
 }
 
 /** 仅补齐实际合并的门禁官方工具身份，客户端已有的 custom/namespace 映射优先。 */
@@ -81,7 +91,16 @@ export async function renderOpencodeZenClientOutput(
   upstream: Response,
   options: OpencodeZenClientRenderOptions,
 ): Promise<Response> {
-  const events = parseUpstreamEvents(from, upstream, options.model);
+  const events = options.continuation
+    ? createUndeclaredToolContinuationEvents(parseUpstreamEvents(from, upstream, options.model), {
+      body: options.continuation.body,
+      identities: options.tools ?? new Map(),
+      protocol: from,
+      parse: (response) => parseUpstreamEvents(from, response, options.model),
+      reinvoke: options.continuation.reinvoke,
+      signal: options.signal ?? new AbortController().signal,
+    })
+    : parseUpstreamEvents(from, upstream, options.model);
   const shared = {
     model: options.model,
     stream: options.stream,

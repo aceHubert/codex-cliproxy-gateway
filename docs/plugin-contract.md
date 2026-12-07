@@ -215,7 +215,8 @@ CodeBuddy 绑定配置读取方法及实例 home，Qoder 绑定实例 home 与�
 包内上下文也使用 AsyncLocalStorage；没有该查询上下文时，
 查询使用已绑定 HostServices，不永久缓存启动时展示值。
 
-CodeBuddy 按当前账号选择读取 .info 展示标签，授权文件不存在时保持 auto 回退；
+CodeBuddy 按当前按地域的账号选择读取 .info 展示标签：每个地域取它锁定的登录或该地域
+auto 命中的登录，再取其中最近刷新的一份；地域值缺省或锁定文件不存在时该地域按 auto 回退；
 Qoder 只检查来源文件存在性，保留 CLI 优先于桌面来源的规则。
 查询不启动 adapter/server/heartbeat，不发模型请求或刷新凭据，
 不返回 token。切换账号或更新本机来源后，下次 UI 查询读取最新状态。

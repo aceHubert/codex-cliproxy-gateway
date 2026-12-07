@@ -5,6 +5,7 @@ import path from "node:path";
 import { composeInstallFailureMessage, restoredHealthUrl, runCli } from "../apps/gateway/src/cli.ts";
 import { realPathOrResolve } from "../apps/gateway/src/paths.ts";
 import test from "./host-test.ts";
+import { withIsolatedHome } from "./isolated-home.ts";
 
 test("restoredHealthUrl prefers the previous host and port after rollback", () => {
   const next = { host: "127.0.0.1", port: 9001 };
@@ -94,20 +95,23 @@ test("webui is removed and web service mode binds the default install config", a
 });
 
 test("web rejects combined or misplaced mode flags before touching the installation", async () => {
-  // 模式互斥与门禁校验先于平台/安装检查，参数错误不依赖运行环境。
-  await assert.rejects(
-    runCli(["web", "--start", "--daemon"]),
-    /--start and --daemon cannot be combined; pick one/,
-  );
-  await assert.rejects(
-    runCli(["web", "--daemon", "--status"]),
-    /--daemon and --status cannot be combined; pick one/,
-  );
-  await assert.rejects(
-    runCli(["web", "--restart", "--stop"]),
-    /--stop and --restart cannot be combined; pick one/,
-  );
-  // web 专属模式 flag 用在其他命令上一律拒绝。
+  // 模式互斥与门禁校验先于平台/安装检查，参数错误不依赖运行环境。runCli 的前置配置同步
+  // （同步默认实例的 config.json）更早于这两条校验：隔离 HOME，失败的调用不改动真实安装。
+  await withIsolatedHome(async () => {
+    await assert.rejects(
+      runCli(["web", "--start", "--daemon"]),
+      /--start and --daemon cannot be combined; pick one/,
+    );
+    await assert.rejects(
+      runCli(["web", "--daemon", "--status"]),
+      /--daemon and --status cannot be combined; pick one/,
+    );
+    await assert.rejects(
+      runCli(["web", "--restart", "--stop"]),
+      /--stop and --restart cannot be combined; pick one/,
+    );
+  });
+  // web 专属模式 flag 用在其他命令上一律拒绝（选项白名单之前报错，不涉及任何实例）。
   await assert.rejects(runCli(["status", "--daemon"]), /--daemon is only supported by the web command/);
   await assert.rejects(runCli(["models", "--start"]), /--start is only supported by the web command/);
 });

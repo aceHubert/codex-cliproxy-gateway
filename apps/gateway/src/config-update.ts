@@ -6,7 +6,10 @@ import { atomicWrite } from "./toml.ts";
 export { readGatewayConfigFile } from "./config-read.ts";
 import { isAgyModel } from "@agent-proxy/agy";
 import { CODEBUDDY_PREFIX, codebuddyModelPrefixes,isCodebuddyModel, WORKBUDDY_PREFIX } from "@agent-proxy/codebuddy/catalog";
-import { isCodebuddyAccountValue } from "@agent-proxy/codebuddy/credentials";
+import {
+  isCodebuddyAccountSelection,
+  isCodebuddyRegionAccountValue,
+} from "@agent-proxy/codebuddy/credentials";
 import { isOpencodeZenModel, OPENCODE_ZEN_PREFIX } from "@agent-proxy/opencode-zen/catalog";
 import { isQoderModel, QODER_CN_PREFIX, QODER_INTL_PREFIX } from "@agent-proxy/qoder/catalog";
 import { isZcodeModel, zcodeStaticModelPrefixes } from "@agent-proxy/zcode/catalog";
@@ -68,9 +71,9 @@ function writeGatewayConfigFile(file: string, value: GatewayConfig): void {
 }
 
 /** Web UI 表单可提交的字段；数值/大小字段按字符串提交，与服务端 CLI 解析规则一致。
- * 注意：CodeBuddy 账号选择（codebuddyAccount，"auto" / `profile:uid` / 裸 uid / 历史
- * .info 文件名）在 Web UI 下拉与 CLI（codebuddy --switch）两个入口写同一字段，
- * 共用同一形状校验与回退语义。
+ * 注意：CodeBuddy 账号选择（codebuddyAccount，按地域对象 `{ cn, intl }`，每个地域为
+ * "auto" / `profile:uid` / 无 uid 登录的 .info 文件名）在 Web UI 下拉与 CLI
+ * （codebuddy --switch）两个入口写同一字段，共用同一形状校验与回退语义。
  * 排除模型：UI 按兼容端分组提交（excludedModelGroups，条目不带前缀，写盘时补全），
  * excludedModels 仍接受完整规则数组（CLI/编程式写入共用严格校验）。 */
 export interface WebUiConfigPatch {
@@ -100,6 +103,53 @@ const SUPPORTED_PATCH_FIELDS = new Set([
   "maxRequestLogs",
   "maxGatewayLogBytes",
 ]);
+
+const CODEBUDDY_ACCOUNT_REGIONS = ["cn", "intl"] as const;
+
+/** 按地域的凭据选择：每个地域恒有值（"auto" 或账号选择值）。 */
+export type CodebuddyAccountSelectionPatch = Record<(typeof CODEBUDDY_ACCOUNT_REGIONS)[number], string>;
+
+function invalidCodebuddyAccountPatch(detail: string): never {
+  throw new Error(`codebuddyAccount expects ${detail}`);
+}
+
+/**
+ * Web UI 提交的 codebuddyAccount：按地域对象 `{ cn, intl }`，每个地域为 "auto" 或该
+ * 地域的账号选择值（形状与地域一致性校验与插件同源）。兼容历史单值 "auto"（两地均
+ * auto）；其他单值锁定不再由 Web UI 提交，切换账号按地域提交对象。作为整个字段的
+ * 新值，未提交的地域记 "auto"；webui 路由按「只改所选地域」的语义先把未提交的地域
+ * 补成它当前的生效选择再交给 applyWebUiConfigPatch。路由在按登录列表校验之前先调用
+ * 它，形状错误与列表外取值各有稳定文案。
+ */
+export function parseCodebuddyAccountPatch(value: unknown): CodebuddyAccountSelectionPatch {
+  if (value === "auto") return { cn: "auto", intl: "auto" };
+  if (!isCodebuddyAccountSelection(value)) {
+    invalidCodebuddyAccountPatch('"auto" or a per-region object such as { cn: "auto", intl: "intl-cli:<uid>" }');
+  }
+  for (const key of Object.keys(value)) {
+    if (!(CODEBUDDY_ACCOUNT_REGIONS as readonly string[]).includes(key)) invalidCodebuddyAccountPatch(`only cn and intl keys, got "${key}"`);
+  }
+  const next = { cn: "auto", intl: "auto" };
+  for (const region of CODEBUDDY_ACCOUNT_REGIONS) {
+    const account = value[region];
+    if (account === undefined) continue;
+    if (!isCodebuddyRegionAccountValue(region, account)) {
+      invalidCodebuddyAccountPatch(`"${region}" to be "auto" or an account of that region such as ${region}-cli:<uid>`);
+    }
+    next[region] = account;
+  }
+  return next;
+}
+
+/** 当前配置与提交的按地域选择是否等价：未设置与历史 "auto" 即两地 auto；对象逐地域
+ * 按原值比较（不换算，避免只为规范化而写盘）；其他历史单值锁定不等价，由按地域对象取代。 */
+function sameCodebuddyAccountSelection(current: unknown, next: CodebuddyAccountSelectionPatch): boolean {
+  if (current === undefined || current === "auto" || current === "default") {
+    return next.cn === "auto" && next.intl === "auto";
+  }
+  if (!isCodebuddyAccountSelection(current)) return false;
+  return (current.cn ?? "auto") === next.cn && (current.intl ?? "auto") === next.intl;
+}
 
 /** selectedModels 提交校验：字符串数组，去首尾空白，拒绝空项与重复项。 */
 export function parseSelectedModels(value: unknown): string[] {
@@ -418,18 +468,16 @@ export function applyWebUiConfigPatch(
     config.codebuddy = patch.codebuddy;
   }
   if (patch.codebuddyAccount !== undefined) {
-    // 形状校验与 CLI --switch 同源（isCodebuddyAccountValue）：接受 "auto"、账号
-    // uid 或历史 .info 文件名（运行期按同账号最新登录解析），拒绝路径注入。具体值
-    // 是否在登录列表中由 webui 路由按 provider 探测拒绝；不存在时运行期回退 auto
-    // 兜底（告警一次、不改配置），不锁死用户。
-    if (typeof patch.codebuddyAccount !== "string" || !isCodebuddyAccountValue(patch.codebuddyAccount)) {
-      throw new Error('codebuddyAccount expects "auto", an account uid, or a .info file name from the CodeBuddy auth directory');
-    }
-    // 归一比较：未设置与 "auto" 同值，语义相同不写盘（避免无变更地把 "auto" 显式
-    // 写进文件）；产生变更时 "auto" 显式落值，与 CLI --switch 的落盘行为一致。
-    if ((config.codebuddyAccount ?? "auto") !== patch.codebuddyAccount) {
-      change("codebuddyAccount", patch.codebuddyAccount);
-      config.codebuddyAccount = patch.codebuddyAccount;
+    // 按地域对象（每个地域 "auto" 或账号选择值）：形状与地域一致性校验与插件同源
+    // （isCodebuddyRegionAccountValue），拒绝路径注入与跨地域的账号值。具体值是否在
+    // 登录列表中由 webui 路由按登录列表拒绝；账号不存在时运行期回退 auto（告警一次、
+    // 不改配置），不锁死用户。
+    const next = parseCodebuddyAccountPatch(patch.codebuddyAccount);
+    // 归一比较：未设置与两地均 "auto" 同值，语义相同不写盘；产生变更时各地域显式
+    // 落值（未提交的地域记 "auto"），与 CLI --switch 的落盘行为一致。
+    if (!sameCodebuddyAccountSelection(config.codebuddyAccount, next)) {
+      change("codebuddyAccount", next);
+      config.codebuddyAccount = next;
     }
   }
   if (patch.qoder !== undefined) {

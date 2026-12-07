@@ -4,11 +4,12 @@ import path from "node:path";
 import { agyCredentialsPresent, defaultAgyCredentialFile } from "@agent-proxy/agy/credentials";
 import { getActiveAccount, withInstanceContext as withCodebuddyInstanceContext } from "@agent-proxy/codebuddy";
 import {
-  canonicalCodebuddyAccountValue,
   codebuddyCredentialsPresent,
+  codebuddyRegionAccounts,
   defaultAuthDirectory,
+  isCodebuddyAccountSelection,
   listCodebuddyAccounts,
-  resolveCodebuddyAccountFile,
+  resolveCodebuddyAutoFiles,
 } from "@agent-proxy/codebuddy/credentials";
 import { getActiveSources, withInstanceContext as withQoderInstanceContext } from "@agent-proxy/qoder";
 import { zcodeConfigPresent } from "@agent-proxy/zcode/config";
@@ -19,6 +20,7 @@ import {
   applyWebUiConfigPatch,
   excludedModelGroupsFor,
   markPendingRestart,
+  parseCodebuddyAccountPatch,
   parseSelectedModels,
   readGatewayConfigFile,
   sanitizeUrlValue,
@@ -420,11 +422,15 @@ function configResponse(
     getConfig: () => live,
     getHome: () => paths.home,
   }, () => getActiveAccount());
-  // 账号选择列表：auto 当前命中的登录标记 autoResolved（前端折叠进 auto 选项，与
-  // CLI --switch 菜单同一语义）；只含文件名与非敏感展示标签，token 绝不进响应。
-  const autoResolvedFile = resolveCodebuddyAccountFile(codebuddyAuthDir, "auto");
+  // 账号选择列表：每个地域各自标注 auto 当前命中的登录（autoResolved：该地域最近刷新
+  // 的那份，前端把它折叠进该地域的 auto 选项，与 CLI --switch 菜单同一语义）；条目携带
+  // 所属地域 region。只含文件名与非敏感展示标签，token 绝不进响应。
+  const autoFiles = resolveCodebuddyAutoFiles(codebuddyAuthDir);
   const codebuddyAccounts = listCodebuddyAccounts(codebuddyAuthDir)
-    .map((entry) => ({ ...entry, autoResolved: entry.file === autoResolvedFile }));
+    .map((entry) => ({
+      ...entry,
+      autoResolved: entry.region !== undefined && entry.file === autoFiles[entry.region],
+    }));
   const qoderSources = withQoderInstanceContext({
     getHome: () => paths.home,
     getSourceOptions: () => ({
@@ -445,10 +451,11 @@ function configResponse(
     editable: {
       zcode: agentConfigEnabled(live, "zcode"),
       codebuddy: agentConfigEnabled(live, "codebuddy"),
-      // 规范化后的凭据选择值："auto" 或账号 uid（历史 .info 文件名值换算为同账号
-      // uid，文件缺失/无 uid 保留原值）。前端 select 绑定与脏比较均以此为准，与
-      // 运行期「同账号取最新登录」同源；提交写回由 POST 的列表校验把关。
-      codebuddyAccount: canonicalCodebuddyAccountValue(codebuddyAuthDir, live.codebuddyAccount),
+      // 各地域的生效选择（规范值："auto" 或 `profile:uid`，历史 .info 文件名值换算为
+      // 同账号 uid，文件缺失/无 uid 保留原值）。前端两个地域下拉分别绑定 cn / intl，
+      // 脏比较均以此为准，与运行期「该地域取该账号最新登录」同源；提交写回由 POST 的
+      // 登录列表校验把关。历史单值字符串在此按账号归属地域归位，前端无感知。
+      codebuddyAccount: codebuddyRegionAccounts(codebuddyAuthDir, live.codebuddyAccount),
       qoder: agentConfigEnabled(live, "qoder"),
       agy: agentConfigEnabled(live, "agy"),
       opencodeZen: agentConfigEnabled(live, "opencodeZen"),
@@ -710,19 +717,34 @@ async function handleWebUiRequestCore(request: Request, config: GatewayConfig, c
     try {
       const managesService = ctx.instanceOnly !== true;
       const { selectedModels, ...configPatch } = patch as Record<string, unknown>;
-      // codebuddyAccount 的取值必须对应当前登录列表中的账号（或 "auto"）：拼写
-      // 错误或已下线账号直接拒绝，不静默写成永远回退 auto 的死值。历史 .info
-      // 文件名不再接受（锁定语义已是账号 uid，旧值经 GET 规范化自然收敛）。
-      if (typeof configPatch.codebuddyAccount === "string" && configPatch.codebuddyAccount !== "auto") {
+      const current = readGatewayConfigFile(ctx.paths.gatewayConfig);
+      // codebuddyAccount：先做形状与地域一致性校验（与插件同源），再按登录列表校验每个
+      // 已提交地域的取值——拼写错误、已下线账号或写错地域的账号直接拒绝，不静默写成永远
+      // 回退 auto 的死值。历史 .info 文件名不再接受（无 uid 的旧客户端登录除外，其列表
+      // 值即文件名）。
+      if (configPatch.codebuddyAccount !== undefined) {
+        const accountPatch = configPatch.codebuddyAccount;
+        parseCodebuddyAccountPatch(accountPatch);
+        // 单值 "auto" 即两地 auto；对象里未提交的地域不参与列表校验。
+        const submitted: Partial<Record<"cn" | "intl", string>> = isCodebuddyAccountSelection(accountPatch) ? accountPatch : {};
         const authDir = ctx.providerDeps?.codebuddyAuthDir ?? defaultAuthDirectory(ctx.paths.home);
         const listed = new Set(listCodebuddyAccounts(authDir)
-          .filter((entry) => !entry.broken)
-          .map((entry) => entry.value));
-        if (!listed.has(configPatch.codebuddyAccount)) {
-          return badRequest('codebuddyAccount expects "auto" or a login currently listed in the account selector');
+          .filter((entry) => !entry.broken && entry.region !== undefined)
+          .map((entry) => `${entry.region}:${entry.value}`));
+        const missing = (["cn", "intl"] as const).find((region) => {
+          const account = submitted[region];
+          return account !== undefined && account !== "auto" && !listed.has(`${region}:${account}`);
+        });
+        if (missing) {
+          return badRequest(`codebuddyAccount.${missing} expects "auto" or a login currently listed in the account selector`);
+        }
+        if (isCodebuddyAccountSelection(accountPatch)) {
+          // 只提交部分地域时，未提交的地域沿用它当前的生效选择（与 CLI --switch 的「只改
+          // 所选地域」同一语义）；要把某地域切回 auto 须显式提交 "auto"。
+          const currentAccounts = codebuddyRegionAccounts(authDir, current.codebuddyAccount);
+          configPatch.codebuddyAccount = { cn: submitted.cn ?? currentAccounts.cn, intl: submitted.intl ?? currentAccounts.intl };
         }
       }
-      const current = readGatewayConfigFile(ctx.paths.gatewayConfig);
       const prepared = Object.keys(configPatch).length
         ? applyWebUiConfigPatch(ctx.paths, configPatch, managesService, { write: false })
         : { config: current, applied: [] };

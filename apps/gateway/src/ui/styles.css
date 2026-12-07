@@ -446,11 +446,30 @@ button {
   cursor: default;
 }
 
-/* CodeBuddy 账号下拉：与开关同行的右侧选择框，基线外观复用 .input-text；
- * 标签较长（昵称 <邮箱> / 地域），允许比常规输入略宽。 */
-.codebuddy-account-select {
+/* CodeBuddy 账号：国内 / 国际两个下拉纵向排列，整体与开关同行、靠右；基线外观复用
+ * .input-text。标签较长（昵称 <邮箱> / 地域），允许比常规输入略宽。 */
+.codebuddy-account-selects {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   flex: 0 1 340px;
+  min-width: 220px;
   max-width: 340px;
+}
+
+.codebuddy-account-field {
+  display: grid;
+  gap: 2px;
+}
+
+.codebuddy-account-region {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.codebuddy-account-select {
+  width: 100%;
+  max-width: none;
 }
 
 .error-text {

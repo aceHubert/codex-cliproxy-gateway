@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { defaultAuthDirectory } from "@agent-proxy/codebuddy/credentials";
 import { zcodeConfigPresent } from "@agent-proxy/zcode/config";
 import { syncGatewayConfigFile } from "../apps/gateway/src/cli.ts";
 import { GATEWAY_CONFIG_SCHEMA_URL, GATEWAY_CONFIG_VERSION, gatewayConfigWarnings, migrateLegacyConfig } from "../apps/gateway/src/config.ts";
@@ -60,21 +61,39 @@ test("ZCode 发布的 JSON Schema 声明默认开启且移除旧属性", () => {
   assert.equal(Object.hasOwn(schema.properties, "zai"), false);
 });
 
-test("CodeBuddy 账号 Schema：codebuddyAccount 为字符串，codebuddyRegion 标 deprecated", () => {
+test("CodeBuddy 账号 Schema：codebuddyAccount 为历史单值字符串或按地域对象，codebuddyRegion 标 deprecated", () => {
   const schema = JSON.parse(fs.readFileSync(
     path.resolve(import.meta.dir, "../apps/gateway/config.schema.json"), "utf8",
-  ));
-  assert.equal(schema.properties.codebuddyAccount.type, "string");
-  assert.match(schema.properties.codebuddyAccount.description, /codebuddy --switch/);
+  )) as {
+    properties: { codebuddyAccount: { description: string; anyOf: Array<{ type?: string; additionalProperties?: boolean; properties?: Record<string, unknown> }> }; codebuddyRegion: { deprecated?: boolean } };
+  };
+  const account = schema.properties.codebuddyAccount;
+  assert.match(account.description, /codebuddy --switch/);
   assert.equal(schema.properties.codebuddyRegion.deprecated, true);
-  // 合法形状不产生软告警；账号 uid、历史 .info 文件名与带路径的账号值触发告警
-  // （uid 是任意无分隔符 token，schema 层不再区分哨兵——"default" 由读取归一
-  // 改写为 "auto"）。
+  // 兼容窗口：历史单值字符串仍合法（读取时自动升级）；按地域对象只允许 cn / intl 两个键。
+  assert.deepEqual(account.anyOf.map((branch) => branch.type), ["string", "object"]);
+  const objectBranch = account.anyOf[1]!;
+  assert.equal(objectBranch.additionalProperties, false);
+  assert.deepEqual(Object.keys(objectBranch.properties ?? {}), ["cn", "intl"]);
+  // 合法形状不产生软告警：历史单值（账号 uid、profile 作用域值、历史 .info 文件名、
+  // auto）与按地域对象（可只写一个地域）。uid 是任意无分隔符 token，schema 层不区分
+  // 哨兵——"default" 由读取归一与命令前置同步改写。
   const config = validConfig(resolvePaths({ HOME: "/tmp/codex-codebuddy-schema" }));
-  assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount: "Tencent-Cloud.coding-copilot.info" }), []);
-  assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount: "uid-1234" }), []);
-  assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount: "auto" }), []);
+  for (const codebuddyAccount of [
+    "Tencent-Cloud.coding-copilot.info", "uid-1234", "auto", "intl-cli:uid-1234",
+    { cn: "auto" }, { cn: "auto", intl: "intl-cli:uid-1234" }, { intl: "legacy-nouid.info" },
+  ]) {
+    assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount }), [], JSON.stringify(codebuddyAccount));
+  }
+  // 带路径的账号值、未知地域键、非字符串的地域值，以及既非字符串也非对象的值，都只
+  // 报告 codebuddyAccount 自己的问题（带路径的对象值定位到具体地域）。
   assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount: "../escape.info" }), ["$.codebuddyAccount has an invalid format"]);
+  assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount: { cn: "../escape.info" } }), ["$.codebuddyAccount.cn has an invalid format"]);
+  assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount: { us: "auto" } }), ["$.codebuddyAccount.us is not a supported field"]);
+  assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount: { cn: 1 } }), ["$.codebuddyAccount.cn should be string"]);
+  for (const codebuddyAccount of [[], 123, null]) {
+    assert.deepEqual(gatewayConfigWarnings({ ...config, codebuddyAccount }), ["$.codebuddyAccount should be string or object"], JSON.stringify(codebuddyAccount));
+  }
 });
 
 test("旧配置读取只提取合法 enabled，并优先保留新字段", () => {
@@ -110,7 +129,8 @@ test("历史哨兵 codebuddyAccount=default 读取归一为 auto，命令前置�
       fs.writeFileSync(paths.stateFile, JSON.stringify({ version: 4, config }));
       syncGatewayConfigFile(paths);
       const synced = JSON.parse(fs.readFileSync(paths.gatewayConfig, "utf8"));
-      assert.equal(synced.codebuddyAccount, "auto");
+      // 读取归一为 auto，再由同步落成两地 auto 的按地域对象。
+      assert.deepEqual(synced.codebuddyAccount, { cn: "auto", intl: "auto" });
       assert.deepEqual(gatewayConfigWarnings(synced), []);
       assert.deepEqual(JSON.parse(fs.readFileSync(paths.stateFile, "utf8")).config, synced);
       assert.match(fs.readFileSync(paths.stdoutLog, "utf8"), /codebuddyAccount \(default -> auto\)/);
@@ -122,6 +142,62 @@ test("历史哨兵 codebuddyAccount=default 读取归一为 auto，命令前置�
       assert.equal(fs.readFileSync(paths.stdoutLog, "utf8"), audit);
     });
   }
+});
+
+test("历史单值 codebuddyAccount 经命令前置同步升级为按地域对象：锁定归入所属地域，无法归位的保留原字符串", () => {
+  // 读取归一（migrateLegacyConfig）不依赖 agent 插件：单值原样读出，归属地域由同步时
+  // 按登录目录判定；已是按地域对象的配置原样读出。
+  assert.equal(migrateLegacyConfig({ codebuddyAccount: "cn-cli:uid-1" }).codebuddyAccount, "cn-cli:uid-1");
+  assert.deepEqual(migrateLegacyConfig({ codebuddyAccount: { cn: "auto" } }).codebuddyAccount, { cn: "auto" });
+  withConfigFile((paths) => {
+    // 临时 home 里放一份国际站登录（uid-intl），其余账号不存在。
+    const authDirectory = defaultAuthDirectory(paths.home);
+    fs.mkdirSync(authDirectory, { recursive: true });
+    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    fs.writeFileSync(path.join(authDirectory, "intl-login.info"), JSON.stringify({
+      account: { uid: "uid-intl", enterpriseId: "" },
+      auth: {
+        domain: "www.codebuddy.ai",
+        accessToken: `${encode({ alg: "RS256" })}.${encode({ iss: "https://www.codebuddy.ai/auth/realms/copilot" })}.test`,
+        refreshToken: "sync-test-refresh-token",
+        expiresAt: Date.now() + 3_600_000,
+        lastRefreshTime: 1_000,
+      },
+    }));
+    const upgrade = "codebuddyAccount (single -> per region)";
+    const cases: Array<[string, unknown, string | undefined]> = [
+      // [文件里的历史单值, 同步后的值, 审计里的字段（undefined 表示不改写、不记审计）]
+      ["auto", { cn: "auto", intl: "auto" }, upgrade],
+      // profile 作用域值静态归位（账号不存在也一样）。
+      ["cn-cli:uid-1", { cn: "cn-cli:uid-1", intl: "auto" }, upgrade],
+      // 历史文件名 / 裸 uid 按账号当前登录归位，并换算为 profile 作用域账号值。
+      ["intl-login.info", { cn: "auto", intl: "intl-cli:uid-intl" }, upgrade],
+      ["uid-intl", { cn: "auto", intl: "intl-cli:uid-intl" }, upgrade],
+      // 无法归位：账号不存在的历史裸 uid / 文件名保留原字符串（运行期告警并回落 auto，
+      // 账号重新登录后下一次同步再升级）。
+      ["uid-gone", "uid-gone", undefined],
+      ["gone.info", "gone.info", undefined],
+    ];
+    for (const [legacy, expected, field] of cases) {
+      const config = { ...validConfig(paths), configVersion: GATEWAY_CONFIG_VERSION, codebuddyAccount: legacy };
+      fs.writeFileSync(paths.gatewayConfig, JSON.stringify(config));
+      fs.writeFileSync(paths.stateFile, JSON.stringify({ version: 4, config }));
+      fs.writeFileSync(paths.stdoutLog, "");
+      syncGatewayConfigFile(paths);
+      const synced = JSON.parse(fs.readFileSync(paths.gatewayConfig, "utf8"));
+      assert.deepEqual(synced.codebuddyAccount, expected, legacy);
+      assert.deepEqual(gatewayConfigWarnings(synced), [], legacy);
+      assert.deepEqual(JSON.parse(fs.readFileSync(paths.stateFile, "utf8")).config, synced, "state.config 同步");
+      const audit = fs.readFileSync(paths.stdoutLog, "utf8");
+      if (field === undefined) assert.doesNotMatch(audit, /codebuddyAccount/, legacy);
+      else assert.ok(audit.includes(field), `${legacy}: ${audit}`);
+      // 再同步一次：已是按地域对象（或仍无法归位），文件与审计都不再变化。
+      const contents = fs.readFileSync(paths.gatewayConfig, "utf8");
+      syncGatewayConfigFile(paths);
+      assert.equal(fs.readFileSync(paths.gatewayConfig, "utf8"), contents, `${legacy} 同步应幂等`);
+      assert.equal(fs.readFileSync(paths.stdoutLog, "utf8"), audit, `${legacy} 二次同步不重复记审计`);
+    }
+  });
 });
 
 test("旧版本同步补齐 ZCode 默认开启，同版本缺失开关保持文件不变", () => {

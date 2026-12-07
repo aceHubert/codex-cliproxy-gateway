@@ -731,3 +731,52 @@ test("Qoder WebSocket 降级协商日志使用 Qoder 命名空间", TIMEOUT, asy
     assert.ok(!names.some((name) => name.startsWith("cliproxy-")));
   });
 });
+
+test("Qoder 整轮只调用未声明工具时，纠错续轮同轮改用已声明工具", TIMEOUT, async () => {
+  await fixture(async ({ create }) => {
+    const calls: QoderInferPayload[] = [];
+    let inferCount = 0;
+    const turn = (delta: Json, reason: string | null): Response => new Response(
+      envelope({ choices: [{ index: 0, delta, finish_reason: reason }] })
+      + envelope({ usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5, billable: false } })
+      + "event: finish\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+    const handler = create({}, { transport: {
+      fetchCatalog: async () => catalogData(),
+      infer: async (_credential, payload) => {
+        calls.push(payload);
+        inferCount += 1;
+        if (inferCount === 1) {
+          return new Response(envelope({ choices: [{ index: 0, delta: { content: "我查一下。" }, finish_reason: null }] })
+            + envelope({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_bad", function: { name: "tool_functions___exec_command", arguments: '{"q":1}' } }] }, finish_reason: "tool_calls" }] })
+            + envelope({ usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5, billable: false } })
+            + "event: finish\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+        }
+        return turn({ tool_calls: [{ index: 0, id: "call_ok", function: { name: "edit", arguments: '{"path":"a.txt"}' } }] }, "tool_calls");
+      },
+    } });
+    const response = await handler(request(MODEL, {
+      stream: true,
+      tools: [{ type: "function", name: "edit", parameters: { type: "object", properties: { path: { type: "string" } } } }],
+    }));
+    assert.equal(response.status, 200);
+    const final = await decode(response);
+
+    // 首轮 + 一次纠错续轮；续轮体回填被吞调用与纠错结果。
+    assert.equal(calls.length, 2);
+    const retryMessages = calls[1]!.body.messages as Json[];
+    const assistant = retryMessages.find((message) => Array.isArray(message.tool_calls) && message.tool_calls[0]?.function?.name === "tool_functions___exec_command");
+    assert.ok(assistant, "续轮体必须回填被吞调用");
+    assert.equal(assistant.content, "我查一下。");
+    const tool = retryMessages.find((message) => message.role === "tool");
+    assert.ok(tool, "续轮体必须包含纠错工具结果");
+    assert.equal(tool.tool_call_id, "call_bad");
+    assert.match(String(tool.content), /可用工具：edit/);
+
+    // 客户端收到合法调用（还原原始名 edit）且回合正常完成。
+    const call = (final.output as Json[]).find((item) => item.type === "function_call");
+    assert.ok(call, "续轮后的合法调用必须外发");
+    assert.equal(call.name, "edit");
+    assert.equal(final.usage.input_tokens, 6, "续轮用量合并");
+    assert.equal(final.usage.billable, false, "计费字段经增补保留");
+  });
+});

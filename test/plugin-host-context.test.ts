@@ -66,7 +66,7 @@ test("CodeBuddy 零参数账号查询实时跟随配置、账号文件和实例�
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "plugin-account-"));
   const another = path.join(directory, "another");
   fs.mkdirSync(another);
-  let account = "first.info";
+  let account: string | { intl?: string } = "first.info";
   try {
     writeAccount(directory, "first.info", "甲", 1);
     writeAccount(directory, "second.info", "乙", 2);
@@ -89,6 +89,9 @@ test("CodeBuddy 零参数账号查询实时跟随配置、账号文件和实例�
       assert.equal(getActiveAccount(), "新账号 <新账号@example.invalid> / intl");
       account = "auto";
       assert.equal(getActiveAccount(), "新账号 <新账号@example.invalid> / intl");
+      // 按地域对象同样实时跟随：该地域锁定的账号优先于另一地域 auto 命中的登录。
+      account = { intl: "first.info" };
+      assert.equal(getActiveAccount(), "甲 <甲@example.invalid> / intl");
     });
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

@@ -1,8 +1,61 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { atomicWrite } from "./toml.ts";
+
+/** launchctl 调用上限：服务处于 penalty box 时 kickstart 可能无限挂起，避免 CLI 死等。 */
+const LAUNCHCTL_TIMEOUT_MS = 15_000;
+
+/** 随 Node / 包管理器升级而失效的版本目录路径模式。 */
+const VOLATILE_BUN_PATH = /(?:^|\/)(?:\.nvm\/versions|\.fnm\/node-versions|\.volta\/tools|\.asdf\/installs|\.mise\/installs|Cellar\/bun)\//;
+
+export interface ResolveBunPathOptions {
+  execPath?: string;
+  homeDir?: string;
+  isExecutable?: (filePath: string) => boolean;
+}
+
+export interface ResolvedBunPath {
+  path: string;
+  /** 仍落在易失版本目录（本机未找到其他稳定 bun 入口）。 */
+  volatile: boolean;
+  replacedFrom?: string;
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 为 LaunchAgent 选择跨升级稳定的 bun 绝对路径。
+ * launchd 默认 PATH 仅含系统目录，无法省略绝对路径；当当前进程来自 nvm/Cellar 等
+ * 带版本号的易失目录时，优先切换到本机已安装的稳定入口，避免升级后报 EX_CONFIG。
+ */
+export function resolveStableBunPath(options: ResolveBunPathOptions = {}): ResolvedBunPath {
+  const execPath = options.execPath ?? process.execPath;
+  if (!VOLATILE_BUN_PATH.test(execPath)) return { path: execPath, volatile: false };
+  const homeDir = options.homeDir ?? os.homedir();
+  const isExecutable = options.isExecutable ?? isExecutableFile;
+  const candidates = [
+    path.join(homeDir, ".bun", "bin", "bun"),
+    "/opt/homebrew/bin/bun",
+    "/usr/local/bin/bun",
+  ];
+  for (const candidate of candidates) {
+    if (isExecutable(candidate)) {
+      return { path: candidate, volatile: false, replacedFrom: execPath };
+    }
+  }
+  return { path: execPath, volatile: true };
+}
 
 export const LAUNCHD_LABEL = "agent-proxy-gateway";
 export const WEBUI_LAUNCHD_LABEL = "agent-proxy-webui";
@@ -132,11 +185,25 @@ export function renderWebUiAgent({ bunPath, cliPath, codexHome, logPath, label, 
 `;
 }
 
+function isTimeoutError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ETIMEDOUT";
+}
+
 function launchctl(args: string[], ignoreError = false): string {
   try {
-    return execFileSync("/bin/launchctl", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return execFileSync("/bin/launchctl", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: LAUNCHCTL_TIMEOUT_MS,
+    });
   } catch (error) {
     if (ignoreError) return "";
+    if (isTimeoutError(error)) {
+      throw new Error(
+        `launchctl ${args.join(" ")} timed out after ${LAUNCHCTL_TIMEOUT_MS / 1000}s; run "agent-proxy install --yes" to reload the LaunchAgent`,
+        { cause: error },
+      );
+    }
     throw error;
   }
 }
@@ -332,14 +399,57 @@ function loadedPlistLabel(plistPath: string, fallback: string): string {
   return plistServiceLabel(fs.existsSync(plistPath) ? fs.readFileSync(plistPath, "utf8") : "", fallback);
 }
 
-export function startLaunchAgent(plistPath: string, label: string): void {
+/**
+ * 检查 plist 的 ProgramArguments[0] 是否仍可执行；若原 bun 路径因版本管理器升级失效，
+ * 自动用当前解析到的稳定 bun 路径重写 plist（保留其余参数与文件权限），返回是否已改写。
+ */
+function repairPlistExecutable(plistPath: string, bunOptions?: ResolveBunPathOptions): boolean {
+  if (!fs.existsSync(plistPath)) return false;
+  const source = fs.readFileSync(plistPath, "utf8");
+  const args = programArguments(source);
+  if (args.length === 0) return false;
+  const isExecutable = bunOptions?.isExecutable ?? isExecutableFile;
+  if (isExecutable(args[0]!)) return false;
+  const resolved = resolveStableBunPath(bunOptions);
+  if (!isExecutable(resolved.path)) {
+    throw new Error(
+      `LaunchAgent executable not found: ${args[0]}; run "agent-proxy install --yes" to update ${plistPath}`,
+    );
+  }
+  const updated = source.replace(
+    /(<key>\s*ProgramArguments\s*<\/key>\s*)<array>[\s\S]*?<\/array>/,
+    (_, prefix: string) => `${prefix}${plistArray([resolved.path, ...args.slice(1)])}`,
+  );
+  if (updated === source) return false;
+  const mode = fs.statSync(plistPath).mode & 0o777;
+  atomicWrite(plistPath, updated, mode);
+  return true;
+}
+
+/** 处于 penalty box 或上次报 EX_CONFIG(78) 时，直接 kickstart -k 可能挂死，须 bootout+bootstrap 脱困。 */
+function needsReload(status: string): boolean {
+  return /\bpenalty box\b/i.test(status) || /\blast exit code\s*=\s*78\b/.test(status);
+}
+
+export function startLaunchAgent(
+  plistPath: string,
+  label: string,
+  execute: LaunchctlExecutor = launchctl,
+  bunOptions?: ResolveBunPathOptions,
+): void {
   if (!fs.existsSync(plistPath)) throw new Error("Gateway LaunchAgent is not installed");
+  const repaired = repairPlistExecutable(plistPath, bunOptions);
   const domain = launchDomain();
   // 判定与拉起都按真实 Label：plist 内是旧 label 时按新 label 判定「未加载」，
   // 会对同一旧 label 重复 bootstrap 报 Input/output error。
   const actual = loadedPlistLabel(plistPath, label);
-  if (!launchAgentStatus(actual)) launchctl(["bootstrap", domain, plistPath]);
-  launchctl(["kickstart", `${domain}/${actual}`]);
+  const status = launchAgentStatus(actual, execute);
+  if (repaired || (status !== null && needsReload(status))) {
+    reloadLaunchAgent(plistPath, actual, execute);
+    return;
+  }
+  if (!status) execute(["bootstrap", domain, plistPath]);
+  execute(["kickstart", `${domain}/${actual}`]);
 }
 
 export function stopLaunchAgent(plistPath: string): void {
@@ -353,10 +463,24 @@ export function stopLaunchAgent(plistPath: string): void {
   }
 }
 
-export function restartLaunchAgent(plistPath: string, label: string): void {
+export function restartLaunchAgent(
+  plistPath: string,
+  label: string,
+  execute: LaunchctlExecutor = launchctl,
+  bunOptions?: ResolveBunPathOptions,
+): void {
+  const repaired = repairPlistExecutable(plistPath, bunOptions);
   const domain = launchDomain();
-  if (launchAgentStatus(label)) launchctl(["kickstart", "-k", `${domain}/${label}`]);
-  else startLaunchAgent(plistPath, label);
+  const actual = loadedPlistLabel(plistPath, label);
+  const status = launchAgentStatus(actual, execute);
+  if (repaired || (status !== null && needsReload(status))) {
+    if (fs.existsSync(plistPath)) {
+      reloadLaunchAgent(plistPath, actual, execute);
+      return;
+    }
+  }
+  if (status) execute(["kickstart", "-k", `${domain}/${actual}`]);
+  else startLaunchAgent(plistPath, label, execute, bunOptions);
 }
 
 /**
@@ -365,19 +489,24 @@ export function restartLaunchAgent(plistPath: string, label: string): void {
  * 定义重启进程，回滚时恢复到磁盘的旧 plist 不会重新生效。bootout 同时按路径与按
  * Label 执行：前者回收从本路径 bootstrap 的新任务，后者兜底回收按旧路径注册的旧任务。
  */
-export function reloadLaunchAgent(plistPath: string, label: string): void {
+export function reloadLaunchAgent(
+  plistPath: string,
+  label: string,
+  execute: LaunchctlExecutor = launchctl,
+): void {
   const domain = launchDomain();
-  launchctl(["bootout", domain, plistPath], true);
-  launchctl(["bootout", `${domain}/${label}`], true);
-  launchctl(["bootstrap", domain, plistPath]);
   const actual = loadedPlistLabel(plistPath, label);
-  launchctl(["kickstart", `${domain}/${actual}`]);
+  execute(["bootout", domain, plistPath], true);
+  execute(["bootout", `${domain}/${label}`], true);
+  if (actual !== label) execute(["bootout", `${domain}/${actual}`], true);
+  execute(["bootstrap", domain, plistPath]);
+  execute(["kickstart", `${domain}/${actual}`]);
 }
 
-export function launchAgentStatus(label: string): string | null {
+export function launchAgentStatus(label: string, execute: LaunchctlExecutor = launchctl): string | null {
   const domain = launchDomain();
   try {
-    return launchctl(["print", `${domain}/${label}`]);
+    return execute(["print", `${domain}/${label}`]);
   } catch {
     return null;
   }

@@ -622,6 +622,7 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
         const aggregateForClient = input.stream !== true;
         let upstream: Response;
         let convertedTools: ToolIdentityMap = new Map();
+        let continuation: { body: Record<string, unknown>; reinvoke: (body: Record<string, unknown>, signal: AbortSignal) => Promise<Response> } | undefined;
         {
           // R4 统一形态：桥接转换（同协议直通由桥接层处理）→ 查表厂商适配 → fetch。
           const converted = await convertOpencodeZenRequest(protocol, to, input, zenConvertModelOptions(protocol, upstreamModel));
@@ -631,12 +632,25 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
           });
           convertedTools = adapted.tools;
           abort.signal.throwIfAborted();
-          upstream = await fetchImpl(adapted.url, {
-            method: "POST",
-            headers: { ...headers, ...adapted.extraHeaders },
-            body: JSON.stringify(adapted.body),
-            signal: abort.signal,
-          });
+          const sendUpstream = (body: Record<string, unknown>, signal: AbortSignal): Promise<Response> =>
+            fetchImpl(adapted.url, {
+              method: "POST",
+              headers: { ...headers, ...adapted.extraHeaders },
+              body: JSON.stringify(body),
+              signal,
+            });
+          continuation = {
+            body: adapted.body,
+            reinvoke: async (body, signal) => {
+              const response = await sendUpstream(body, signal);
+              if (!response.ok || !response.body) {
+                await response.body?.cancel().catch(() => {});
+                throw new Error(`OpenCode Zen 纠错续轮上游请求失败（HTTP ${response.status}）`);
+              }
+              return response;
+            },
+          };
+          upstream = await sendUpstream(adapted.body, abort.signal);
         }
         if (!upstream.ok || !upstream.body) {
           const errorBody = await upstream.text().catch(() => "");
@@ -661,7 +675,7 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
           // 跨协议：经桥接事件渲染回 chat-completions 客户端（流式 SSE 或聚合 JSON）。
           const rendered = await renderOpencodeZenClientOutput(protocol, "chat-completions", upstream, {
             model: String(input.model ?? upstreamModel), stream: !aggregateForClient, tools: convertedTools,
-            signal: abort.signal, abort: () => { abort.abort(); cleanup(); },
+            signal: abort.signal, abort: () => { abort.abort(); cleanup(); }, continuation,
           });
           const headers = new Headers(rendered.headers);
           if (cacheControl && !headers.has("cache-control")) headers.set("cache-control", cacheControl);
@@ -771,9 +785,23 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
           effortLevels: store.effortLevels(upstreamModel) ?? [], source: input,
         });
         preparedTools = adapted.tools;
-        upstream = await fetchImpl(adapted.url, {
-          method: "POST", headers: { ...headers, ...adapted.extraHeaders }, body: JSON.stringify(adapted.body), signal: abort.signal,
-        });
+        const sendUpstream = (body: Record<string, unknown>, signal: AbortSignal): Promise<Response> =>
+          fetchImpl(adapted.url, {
+            method: "POST", headers: { ...headers, ...adapted.extraHeaders }, body: JSON.stringify(body), signal,
+          });
+        // 未声明工具纠错续轮：以已发送体为基底，重发由驱动器决定（渲染器路径专用）。
+        const continuation = {
+          body: adapted.body,
+          reinvoke: async (body: Record<string, unknown>, signal: AbortSignal): Promise<Response> => {
+            const response = await sendUpstream(body, signal);
+            if (!response.ok || !response.body) {
+              await response.body?.cancel().catch(() => {});
+              throw new Error(`OpenCode Zen 纠错续轮上游请求失败（HTTP ${response.status}）`);
+            }
+            return response;
+          },
+        };
+        upstream = await sendUpstream(adapted.body, abort.signal);
         if (!upstream.ok || !upstream.body) {
           const errorBody = await upstream.text().catch(() => "");
           const safe = normalizeOpencodeZenUpstreamError(upstream.status, errorBody);
@@ -791,7 +819,7 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
           if (!clientStreams) {
             const rendered = await renderOpencodeZenClientOutput("responses", "responses", upstream, {
               model: String(input.model ?? upstreamModel), stream: false, tools: preparedTools,
-              signal: abort.signal, abort: () => { abort.abort(); cleanup(); },
+              signal: abort.signal, abort: () => { abort.abort(); cleanup(); }, continuation,
             });
             const completion = await rendered.text();
             log(200, completion, rendered.headers);
@@ -806,7 +834,7 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
         }
         const rendered = await renderOpencodeZenClientOutput(protocol, "responses", upstream, {
           model: String(input.model ?? upstreamModel), stream: clientStreams, tools: preparedTools,
-          signal: abort.signal, abort: () => { abort.abort(); cleanup(); },
+          signal: abort.signal, abort: () => { abort.abort(); cleanup(); }, continuation,
         });
         if (!clientStreams) {
           const completion = await rendered.text();
@@ -895,9 +923,23 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
           effortLevels: store.effortLevels(upstreamModel) ?? [], source: input,
         });
         preparedTools = adapted.tools;
-        upstream = await fetchImpl(adapted.url, {
-          method: "POST", headers: { ...headers, ...adapted.extraHeaders }, body: JSON.stringify(adapted.body), signal: abort.signal,
-        });
+        const sendUpstream = (body: Record<string, unknown>, signal: AbortSignal): Promise<Response> =>
+          fetchImpl(adapted.url, {
+            method: "POST", headers: { ...headers, ...adapted.extraHeaders }, body: JSON.stringify(body), signal,
+          });
+        // 未声明工具纠错续轮：以已发送体为基底，重发由驱动器决定（渲染器路径专用）。
+        const continuation = {
+          body: adapted.body,
+          reinvoke: async (body: Record<string, unknown>, signal: AbortSignal): Promise<Response> => {
+            const response = await sendUpstream(body, signal);
+            if (!response.ok || !response.body) {
+              await response.body?.cancel().catch(() => {});
+              throw new Error(`OpenCode Zen 纠错续轮上游请求失败（HTTP ${response.status}）`);
+            }
+            return response;
+          },
+        };
+        upstream = await sendUpstream(adapted.body, abort.signal);
         if (!upstream.ok || !upstream.body) {
           const errorBody = await upstream.text().catch(() => "");
           const safe = normalizeOpencodeZenUpstreamError(upstream.status, errorBody);
@@ -927,7 +969,7 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
         }
         const rendered = await renderOpencodeZenClientOutput(protocol, "anthropic", upstream, {
           model: String(input.model ?? upstreamModel), stream: clientStreams, tools: preparedTools,
-          signal: abort.signal, abort: () => { abort.abort(); cleanup(); },
+          signal: abort.signal, abort: () => { abort.abort(); cleanup(); }, continuation,
         });
         if (!clientStreams) {
           const message = await rendered.text();
@@ -1016,9 +1058,23 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
           effortLevels: store.effortLevels(upstreamModel) ?? [], source: input,
         });
         preparedTools = adapted.tools;
-        upstream = await fetchImpl(adapted.url, {
-          method: "POST", headers: { ...headers, ...adapted.extraHeaders }, body: JSON.stringify(adapted.body), signal: abort.signal,
-        });
+        const sendUpstream = (body: Record<string, unknown>, signal: AbortSignal): Promise<Response> =>
+          fetchImpl(adapted.url, {
+            method: "POST", headers: { ...headers, ...adapted.extraHeaders }, body: JSON.stringify(body), signal,
+          });
+        // 未声明工具纠错续轮：以已发送体为基底，重发由驱动器决定（渲染器路径专用）。
+        const continuation = {
+          body: adapted.body,
+          reinvoke: async (body: Record<string, unknown>, signal: AbortSignal): Promise<Response> => {
+            const response = await sendUpstream(body, signal);
+            if (!response.ok || !response.body) {
+              await response.body?.cancel().catch(() => {});
+              throw new Error(`OpenCode Zen 纠错续轮上游请求失败（HTTP ${response.status}）`);
+            }
+            return response;
+          },
+        };
+        upstream = await sendUpstream(adapted.body, abort.signal);
         if (!upstream.ok || !upstream.body) {
           const errorBody = await upstream.text().catch(() => "");
           const safe = normalizeOpencodeZenUpstreamError(upstream.status, errorBody);
@@ -1048,7 +1104,7 @@ function buildOpencodeZenAdapter(config: AgentConfig, dependencies: OpencodeZenD
         }
         const rendered = await renderOpencodeZenClientOutput(protocol, "gemini", upstream, {
           model: pathModel || upstreamModel, stream: clientStreams, tools: preparedTools,
-          signal: abort.signal, abort: () => { abort.abort(); cleanup(); },
+          signal: abort.signal, abort: () => { abort.abort(); cleanup(); }, continuation,
         });
         if (!clientStreams) {
           const completion = await rendered.text();

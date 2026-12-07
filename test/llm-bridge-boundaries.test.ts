@@ -5,8 +5,8 @@ import test from "node:test";
 import ts from "typescript";
 
 /**
- * 边界静态检查：AGY 独立转换请求与响应，仅复用桥接的工具名匹配函数；
- * 四类标准桥接 agent 的请求一律走公共 convertRequest；
+ * 边界静态检查：AGY 独立转换请求与响应，仅复用桥接的工具名匹配与未声明工具
+ * 公告文案（容错口径统一）；四类标准桥接 agent 的请求一律走公共 convertRequest；
  * 已停更的 npm llm-bridge 不再进入任何依赖；只有 llm-bridge 包允许依赖
  * @ai-sdk/*（协议引擎）。
  */
@@ -36,7 +36,7 @@ test("AGY 仅在响应层复用桥接工具名匹配，协议转换保持独立"
     const clause = declaration.importClause;
     assert.ok(clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings));
     assert.deepEqual(clause.namedBindings.elements.map(element => (element.propertyName ?? element.name).text),
-      ["remapUndeclaredToolName"]);
+      ["remapUndeclaredToolName", "undeclaredToolFeedback", "undeclaredToolNotice"]);
   }
 });
 

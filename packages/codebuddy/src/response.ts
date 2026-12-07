@@ -1,4 +1,4 @@
-import { createClientResponse } from "@agent-proxy/llm-bridge";
+import { createClientResponse, createUndeclaredToolContinuationEvents, parseUpstreamEvents, type BridgeStreamEvent } from "@agent-proxy/llm-bridge";
 import { encodeCodebuddyReasoning } from "./wire.ts";
 import type { ClientProtocol } from "@agent-proxy/plugin-api";
 import type { CodebuddyToolMap } from "./request.ts";
@@ -18,6 +18,14 @@ export interface CodebuddyResponseOptions {
   onComplete?: (response: Record<string, unknown>) => void;
   onChunk?: (chunk: string) => void;
   sanitizeError?: (error: Record<string, unknown>) => Record<string, unknown>;
+  /**
+   * 未声明工具纠错续轮：body 为已发送的上游请求体；reinvoke 返回新的上游响应。
+   * 缺省保持容错层「吞调用 + 公告」的旧行为。
+   */
+  continuation?: {
+    body: Record<string, unknown>;
+    reinvoke(body: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
+  };
 }
 
 export async function createCodebuddyResponse(
@@ -40,6 +48,16 @@ export async function createCodebuddyResponse(
     // reasoning_content 厂商字段。两者都是服务合同，不进入公共转换核心。
     encodeReasoning: deepseek ? (text) => encodeCodebuddyReasoning(responseOptions.model, text) : undefined,
     chatReasoningField: deepseek ? "reasoning_content" : undefined,
+    ...(responseOptions.continuation ? {
+      transform: (events) => createUndeclaredToolContinuationEvents(events as AsyncGenerator<BridgeStreamEvent>, {
+        body: responseOptions.continuation!.body,
+        identities: responseOptions.tools,
+        protocol: "chat-completions",
+        parse: (response) => parseUpstreamEvents("chat-completions", response, responseOptions.model),
+        reinvoke: responseOptions.continuation!.reinvoke,
+        signal: responseOptions.signal ?? new AbortController().signal,
+      }),
+    } : {}),
   });
   return result.response;
 }

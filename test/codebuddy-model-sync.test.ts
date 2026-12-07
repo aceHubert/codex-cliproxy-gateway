@@ -10,11 +10,11 @@ import type { CodebuddyDependencies } from "@agent-proxy/codebuddy";
 import type { GatewayConfig } from "../apps/gateway/src/types.ts";
 
 const TIMEOUT = { timeout: 60_000 };
-const BOTH_REGION_SLUGS = [
+// 目录出口按「同地域 + 裸 ID」合并 cli/work 两族的同名模型（cli 族胜出），两地各留一条；
+// 两族各自的 profile 缓存仍完整保存同名模型，由各用例里的缓存断言守住。
+const DEDUPED_REGION_SLUGS = [
   "codebuddy-cn/shared-model",
   "codebuddy-intl/shared-model",
-  "workbuddy-cn/shared-model",
-  "workbuddy-intl/shared-model",
 ];
 
 function loginInfo(domain: string, lastRefreshTime: number) {
@@ -86,7 +86,7 @@ test("模型同步刷新同时采集两地目录，并从各 profile 缓存离�
     const { config, dependencies, cacheDirectory, requested } = fixture;
     const refreshed = await collectAdapterModels(config, { codebuddy: dependencies }, { refresh: true, cacheDirectory });
     assert.deepEqual(refreshed.failures, []);
-    assert.deepEqual(refreshed.entries.map((entry) => entry.slug).sort(), BOTH_REGION_SLUGS);
+    assert.deepEqual(refreshed.entries.map((entry) => entry.slug).sort(), DEDUPED_REGION_SLUGS);
     assert.deepEqual(requested.sort(), [
       "https://copilot.tencent.com/v3/config",
       "https://www.codebuddy.ai/v3/config",
@@ -99,6 +99,10 @@ test("模型同步刷新同时采集两地目录，并从各 profile 缓存离�
     ] as const) {
       const cache = JSON.parse(fs.readFileSync(path.join(cacheDirectory, `${product}-catalog.json`), "utf8"));
       assert.deepEqual(Object.keys(cache.profiles).sort(), profiles);
+      // 去重只作用于目录出口：两族各自的 profile 缓存仍各存一份同名模型。
+      for (const profile of profiles) {
+        assert.ok(cache.profiles[profile].models.some((model: { slug: string }) => model.slug === "shared-model"));
+      }
     }
     let offlineRequests = 0;
     const offline = await collectAdapterModels(config, {
@@ -118,7 +122,8 @@ test("模型同步仅存在国内 info 登录时不生成或请求国际目录",
       refresh: true, cacheDirectory: fixture.cacheDirectory,
     });
     assert.deepEqual(result.failures, []);
-    assert.deepEqual(result.entries.map((entry) => entry.slug).sort(), ["codebuddy-cn/shared-model", "workbuddy-cn/shared-model"]);
+    // 同地域两族的同名模型在目录出口合并，cli 族胜出；国内两个产品接口各请求一次，国际一次都没请求。
+    assert.deepEqual(result.entries.map((entry) => entry.slug).sort(), ["codebuddy-cn/shared-model"]);
     assert.equal(fixture.requested.length, 2);
   } finally {
     fs.rmSync(fixture.directory, { recursive: true, force: true });
@@ -152,11 +157,11 @@ test("模型同步推送把两地同名模型完整写入 ZCode 的模型映射�
     assert.equal(rules.length, 1);
     const rule = rules[0];
     assert.equal(rule.providerName, "AgentProxy");
-    assert.deepEqual([...rule.config.modelOrder].sort(), BOTH_REGION_SLUGS);
+    assert.deepEqual([...rule.config.modelOrder].sort(), DEDUPED_REGION_SLUGS);
     assert.deepEqual(rule.config.personalModelIds, rule.config.modelOrder);
     const client = JSON.parse(fs.readFileSync(paths.configFile, "utf8"));
-    assert.deepEqual(Object.keys(client.provider[rule.providerId].models).sort(), BOTH_REGION_SLUGS);
-    assert.deepEqual(document.config.modelConfigRules.providerModelRules.map((item: { modelId: string }) => item.modelId).sort(), BOTH_REGION_SLUGS);
+    assert.deepEqual(Object.keys(client.provider[rule.providerId].models).sort(), DEDUPED_REGION_SLUGS);
+    assert.deepEqual(document.config.modelConfigRules.providerModelRules.map((item: { modelId: string }) => item.modelId).sort(), DEDUPED_REGION_SLUGS);
   } finally {
     fs.rmSync(fixture.directory, { recursive: true, force: true });
   }

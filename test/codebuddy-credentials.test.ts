@@ -8,6 +8,7 @@ import {
   CodebuddyCredentialError,
   codebuddyCredentialsPresent,
   codebuddyEndpoint,
+  codebuddyRegionAccounts,
   createCodebuddyCredentialCache,
   defaultAuthDirectory,
   isCodebuddyAccountValue,
@@ -17,7 +18,10 @@ import {
   profileRegion,
   profileSite,
   resolveCodebuddyAccountFile,
+  resolveCodebuddyAutoFiles,
   tokenIssuer,
+  upgradeLegacyCodebuddyAccount,
+  validateCodebuddyAccountValue, type CodebuddyAccountSelection,
 } from "@agent-proxy/codebuddy/credentials";
 import test from "./host-test.ts";
 
@@ -187,19 +191,22 @@ test("锁定账号（uid）跟随同账号最新登录：产品接口按需适�
   }
 });
 
-test("锁定账号的地域与请求 slug 不匹配时直接报错，不跨地域回退", async () => {
+test("历史单值锁定只作用于账号所属地域：另一地域未配置，按 auto 选取", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-cred-lock-region-"));
   try {
-    const intl = infoFile("www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot", { lastRefreshTime: 1_000 });
+    const intl = infoFile("www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot", { lastRefreshTime: 9_000 });
     intl.account.uid = "uid-intl";
-    const cn = infoFile("www.codebuddy.cn", "https://www.codebuddy.cn/auth/realms/copilot", { lastRefreshTime: 5_000 });
+    const cn = infoFile("www.codebuddy.cn", "https://www.codebuddy.cn/auth/realms/copilot", { lastRefreshTime: 1_000 });
     cn.account.uid = "uid-cn";
     fs.writeFileSync(path.join(directory, "intl.info"), JSON.stringify(intl));
     fs.writeFileSync(path.join(directory, "cn.info"), JSON.stringify(cn));
     const cache = createCodebuddyCredentialCache(directory, { preferredAccount: "uid-intl" });
     try {
       assert.equal((await cache.forProduct("cli")).profile, "intl-cli");
-      await assert.rejects(cache.forProduct("cli", "cn"), /国内.*登录凭据/);
+      assert.equal((await cache.forProduct("cli", "intl")).accountUid, "uid-intl");
+      // 单值字符串自动升级为「国际锁定、国内 auto」：国内请求走 auto，不再因地域不符报错。
+      assert.equal((await cache.forProduct("cli", "cn")).accountUid, "uid-cn", "未配置的地域按 auto 选取");
+      assert.equal((await cache.forProduct("work", "cn")).endpoint, "https://www.workbuddy.cn");
     } finally {
       cache.close();
     }
@@ -479,6 +486,31 @@ test("标签解析与网关凭据选取同源：auto 命中同一份登录", () 
   })();
 });
 
+test("按地域对象的标签解析与运行期同源：取两地命中里最近刷新的登录，损坏的锁定文件给出诊断标签", () => {
+  const directory = dualRegionAccountDirectory();
+  try {
+    // 国内锁定较旧的 cn-a（t=1_000），国际 auto 命中全局最新的 uid-intl（t=9_000）→ 取后者。
+    assert.equal(resolveCodebuddyAccountFile(directory, { cn: "cn-cli:uid-cn-a" }), "intl.info");
+    assert.equal(codebuddyAccountLabel(directory, { cn: "cn-cli:uid-cn-a" }), "uid-intl / intl");
+    // 国际锁定、国内 auto：国际那份更新，同样是它。
+    assert.equal(resolveCodebuddyAccountFile(directory, { intl: "intl-cli:uid-intl" }), "intl.info");
+    // 所选账号不存在：该地域回落 auto，标签与运行期实际命中的登录一致。
+    assert.equal(codebuddyAccountLabel(directory, { intl: "intl-cli:uid-gone" }), "uid-intl / intl");
+    // 无 uid 的旧客户端登录：按文件名直读展示。
+    const noUid = infoFile("www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot", { lastRefreshTime: 20_000 });
+    delete noUid.account.uid;
+    fs.writeFileSync(path.join(directory, "legacy-nouid.info"), JSON.stringify(noUid));
+    assert.equal(resolveCodebuddyAccountFile(directory, { cn: "cn-cli:uid-cn-a", intl: "legacy-nouid.info" }), "legacy-nouid.info");
+    assert.equal(codebuddyAccountLabel(directory, { cn: "cn-cli:uid-cn-a", intl: "legacy-nouid.info" }), "legacy-nouid.info / intl");
+    // 按地域对象指向损坏的锁定文件：诊断标签优先于另一地域的正常命中（网关直读同样报错）。
+    fs.writeFileSync(path.join(directory, "broken-locked.info"), "{ not json");
+    assert.equal(resolveCodebuddyAccountFile(directory, { cn: "cn-cli:uid-cn-a", intl: "broken-locked.info" }), "broken-locked.info");
+    assert.equal(codebuddyAccountLabel(directory, { cn: "cn-cli:uid-cn-a", intl: "broken-locked.info" }), "broken-locked.info（凭据无法读取）");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("listCodebuddyAccounts 列出全部登录，损坏文件标注不可选", () => {
   const directory = mixedAccountDirectory();
   try {
@@ -489,6 +521,9 @@ test("listCodebuddyAccounts 列出全部登录，损坏文件标注不可选", (
     assert.match(entries[0].label, /broken\.info/);
     const usable = entries.filter((entry) => !entry.broken);
     assert.deepEqual(usable.map((entry) => entry.label), ["小明 / cn", "Alice <alice@example.com> / intl"]);
+    // 条目携带所属地域（按地域下拉与 --switch 菜单据此分组）；损坏登录无法判定地域。
+    assert.deepEqual(usable.map((entry) => entry.region), ["cn", "intl"]);
+    assert.equal(entries[0].region, undefined);
     // 目录缺失时为空列表（--switch 显示未登录提示）。
     assert.deepEqual(listCodebuddyAccounts(path.join(directory, "missing")), []);
   } finally {
@@ -587,7 +622,8 @@ test("同账号跨地域双登录：profile 作用域锁定钉住地域，裸 ui
     try {
       assert.equal((await pinned.forProduct("cli")).profile, "cn-cli");
       assert.equal((await pinned.forProduct("cli", "cn")).profile, "cn-cli");
-      await assert.rejects(pinned.forProduct("cli", "intl"), /国际.*登录凭据/, "钉住 cn 时不跨地域回退");
+      // 单值字符串锁定只作用于账号所属地域：国际地域未配置，按 auto 选取。
+      assert.equal((await pinned.forProduct("cli", "intl")).profile, "intl-cli", "未配置的地域按 auto 选取");
     } finally {
       pinned.close();
     }
@@ -697,6 +733,178 @@ test("目录删除与重建：缓存暂留旧凭据，refresh 后恢复", async 
     } finally {
       cache.close();
     }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/** 两地多账号目录：国内两份登录（cn-b 更新），国际一份（全局最新）。 */
+function dualRegionAccountDirectory(): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-cred-regions-"));
+  const write = (file: string, domain: string, issuer: string, uid: string, lastRefreshTime: number) => {
+    const login = infoFile(domain, issuer, { lastRefreshTime });
+    login.account.uid = uid;
+    fs.writeFileSync(path.join(directory, file), JSON.stringify(login));
+  };
+  write("cn-a.info", "www.codebuddy.cn", "https://www.codebuddy.cn/auth/realms/copilot", "uid-cn-a", 1_000);
+  write("cn-b.info", "www.codebuddy.cn", "https://www.codebuddy.cn/auth/realms/copilot", "uid-cn-b", 5_000);
+  write("intl.info", "www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot", "uid-intl", 9_000);
+  return directory;
+}
+
+test("按地域对象：锁定只作用于所选地域，另一地域照常 auto", async () => {
+  const directory = dualRegionAccountDirectory();
+  const cache = createCodebuddyCredentialCache(directory, { preferredAccount: { cn: "cn-cli:uid-cn-a" } });
+  try {
+    assert.equal((await cache.forProduct("cli", "cn")).accountUid, "uid-cn-a", "国内锁定指定账号，即使另一份国内登录更新");
+    const work = await cache.forProduct("work", "cn");
+    assert.equal(work.accountUid, "uid-cn-a");
+    assert.equal(work.profile, "cn-work", "接口产品不一致时沿用同账号换端点");
+    assert.equal(work.endpoint, "https://www.workbuddy.cn");
+    assert.equal((await cache.forProduct("cli", "intl")).accountUid, "uid-intl", "国际地域未配置，按 auto 选取");
+    assert.equal((await cache.forProduct("work", "intl")).profile, "intl-work");
+  } finally {
+    cache.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("按地域对象：两地可同时锁定不同账号，互不影响", async () => {
+  const directory = dualRegionAccountDirectory();
+  const cache = createCodebuddyCredentialCache(directory, {
+    preferredAccount: { cn: "cn-cli:uid-cn-a", intl: "intl-cli:uid-intl" },
+  });
+  try {
+    assert.equal((await cache.forProduct("cli", "cn")).accountUid, "uid-cn-a", "国内锁定较旧的账号，不被更新的国内登录顶替");
+    const intl = await cache.forProduct("work", "intl");
+    assert.equal(intl.accountUid, "uid-intl");
+    assert.equal(intl.profile, "intl-work", "国际锁定经产品适配服务 WorkBuddy 接口");
+    assert.equal(intl.endpoint, "https://www.workbuddy.ai");
+  } finally {
+    cache.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("profile 作用域值只钉该产品的登录：账号没有该产品登录时按缺失回落 auto 并告警", async () => {
+  const directory = dualRegionAccountDirectory();
+  const warnings: Array<[string, string | undefined]> = [];
+  const cache = createCodebuddyCredentialCache(directory, {
+    preferredAccount: { intl: "intl-work:uid-intl" },
+    onAccountFallback: (account, region) => { warnings.push([account, region]); },
+  });
+  try {
+    // uid-intl 只有 intl-cli 登录：intl-work 作用域下无命中，等同账号不存在。
+    assert.equal((await cache.forProduct("cli", "intl")).accountUid, "uid-intl");
+    assert.deepEqual(warnings, [["intl-work:uid-intl", "intl"]]);
+  } finally {
+    cache.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("按地域对象：所选账号不存在时该地域告警一次并回落 auto，另一地域不受影响", async () => {
+  const directory = dualRegionAccountDirectory();
+  const warnings: Array<[string, string | undefined]> = [];
+  const cache = createCodebuddyCredentialCache(directory, {
+    preferredAccount: { cn: "cn-cli:uid-gone", intl: "intl-cli:uid-intl" },
+    onAccountFallback: (account, region) => { warnings.push([account, region]); },
+  });
+  const loginFile = path.join(directory, "cn-gone.info");
+  try {
+    assert.equal((await cache.forProduct("cli", "cn")).accountUid, "uid-cn-b", "账号缺失时国内回落 auto（最近的国内登录）");
+    assert.equal((await cache.forProduct("cli", "cn")).accountUid, "uid-cn-b");
+    assert.deepEqual(warnings, [["cn-cli:uid-gone", "cn"]], "同一地域的缺失告警只记一次");
+    assert.equal((await cache.forProduct("cli", "intl")).accountUid, "uid-intl", "另一地域的锁定不受影响");
+    // 账号重新登录后无需改配置：缓存重扫即恢复锁定；再次登出后告警重新布防。
+    const login = infoFile("www.codebuddy.cn", "https://www.codebuddy.cn/auth/realms/copilot", { lastRefreshTime: 500 });
+    login.account.uid = "uid-gone";
+    fs.writeFileSync(loginFile, JSON.stringify(login));
+    cache.refresh();
+    assert.equal((await cache.forProduct("cli", "cn")).accountUid, "uid-gone");
+    fs.rmSync(loginFile);
+    cache.refresh();
+    assert.equal((await cache.forProduct("cli", "cn")).accountUid, "uid-cn-b");
+    assert.equal(warnings.length, 2);
+  } finally {
+    cache.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("地域专属值指向另一地域的账号：配置校验拒绝；绕过校验时运行期直接报错", async () => {
+  const directory = dualRegionAccountDirectory();
+  assert.throws(() => validateCodebuddyAccountValue({ cn: "intl-cli:uid-intl" }), /codebuddyAccount\.cn/);
+  const cache = createCodebuddyCredentialCache(directory, {
+    preferredAccount: { cn: "intl-cli:uid-intl" } as unknown as CodebuddyAccountSelection,
+  });
+  try {
+    await assert.rejects(cache.forProduct("cli", "cn"), /codebuddyAccount\.cn 指向的账号不属于国内地域/);
+  } finally {
+    cache.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("validateCodebuddyAccountValue：按地域对象只接受 auto 与本地域账号值", () => {
+  const valid: unknown[] = [
+    undefined, "auto", "uid-1234", "intl-cli:uid-1234", {}, { cn: "auto" },
+    { cn: "cn-work:uid-1", intl: "auto" }, { intl: "legacy-nouid.info" },
+  ];
+  for (const account of valid) assert.doesNotThrow(() => validateCodebuddyAccountValue(account), JSON.stringify(account));
+  assert.throws(() => validateCodebuddyAccountValue({ us: "auto" }), /cn 与 intl/, "未知地域键");
+  assert.throws(() => validateCodebuddyAccountValue({ cn: "uid-1234" }), /codebuddyAccount\.cn/, "裸 uid 无法静态判定归属地域");
+  assert.throws(() => validateCodebuddyAccountValue({ cn: "intl-cli:uid-1" }), /codebuddyAccount\.cn/, "账号地域必须与所在地域一致");
+  assert.throws(() => validateCodebuddyAccountValue({ intl: "../evil.info" }), /codebuddyAccount\.intl/, "拒绝路径形状");
+  assert.throws(() => validateCodebuddyAccountValue({ cn: 1 }), /codebuddyAccount\.cn/);
+  for (const invalid of [123, [], null, "", "a/b.info"]) {
+    assert.throws(() => validateCodebuddyAccountValue(invalid), JSON.stringify(invalid));
+  }
+});
+
+test("codebuddyRegionAccounts：对象逐地域规范化，历史单值按账号归属地域归位", () => {
+  const directory = mixedAccountDirectory();
+  try {
+    const noUid = infoFile("www.codebuddy.ai", "https://www.codebuddy.ai/auth/realms/copilot");
+    delete noUid.account.uid;
+    fs.writeFileSync(path.join(directory, "legacy-nouid.info"), JSON.stringify(noUid));
+    assert.deepEqual(codebuddyRegionAccounts(directory, undefined), { cn: "auto", intl: "auto" });
+    assert.deepEqual(codebuddyRegionAccounts(directory, "auto"), { cn: "auto", intl: "auto" });
+    assert.deepEqual(codebuddyRegionAccounts(directory, { cn: "auto", intl: "auto" }), { cn: "auto", intl: "auto" });
+    // 历史单值锁定：归入账号所属的地域，未配置的另一地域为 auto。
+    assert.deepEqual(codebuddyRegionAccounts(directory, "intl-cli:uid-intl"), { cn: "auto", intl: "intl-cli:uid-intl" });
+    assert.deepEqual(codebuddyRegionAccounts(directory, "intl-login.info"), { cn: "auto", intl: "intl-cli:uid-intl" }, "历史文件名同样归位并换算为 profile:uid");
+    assert.deepEqual(codebuddyRegionAccounts(directory, { cn: "cn-login.info" }), { cn: "cn-cli:uid-cn", intl: "auto" });
+    assert.deepEqual(codebuddyRegionAccounts(directory, { intl: "legacy-nouid.info" }), { cn: "auto", intl: "legacy-nouid.info" }, "无 uid 登录保持文件名");
+    assert.deepEqual(codebuddyRegionAccounts(directory, { cn: "cn-cli:uid-gone" }), { cn: "cn-cli:uid-gone", intl: "auto" }, "无命中保留原值供占位提示");
+    assert.deepEqual(codebuddyRegionAccounts(directory, "uid-gone"), { cn: "auto", intl: "auto" }, "账号不存在的历史裸 uid 无法判定归属，两地 auto");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("upgradeLegacyCodebuddyAccount：auto 与可归位的锁定升级为对象，无法归位的保留字符串", () => {
+  const directory = mixedAccountDirectory();
+  try {
+    assert.equal(upgradeLegacyCodebuddyAccount(directory, undefined), undefined);
+    assert.deepEqual(upgradeLegacyCodebuddyAccount(directory, "auto"), { cn: "auto", intl: "auto" });
+    assert.deepEqual(upgradeLegacyCodebuddyAccount(directory, "default"), { cn: "auto", intl: "auto" });
+    assert.deepEqual(upgradeLegacyCodebuddyAccount(directory, "cn-cli:uid-cn"), { cn: "cn-cli:uid-cn", intl: "auto" }, "profile 作用域值可静态归位，账号缺失也一样");
+    assert.deepEqual(upgradeLegacyCodebuddyAccount(directory, "uid-intl"), { cn: "auto", intl: "intl-cli:uid-intl" }, "裸 uid 按账号当前登录归位并换算");
+    assert.equal(upgradeLegacyCodebuddyAccount(directory, "uid-gone"), undefined, "账号不存在时保留原字符串");
+    assert.equal(upgradeLegacyCodebuddyAccount(directory, "gone.info"), undefined);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("resolveCodebuddyAutoFiles：各地域 auto 命中各自的最近刷新登录", () => {
+  const directory = dualRegionAccountDirectory();
+  try {
+    assert.deepEqual(resolveCodebuddyAutoFiles(directory), { cn: "cn-b.info", intl: "intl.info" });
+    fs.rmSync(path.join(directory, "intl.info"));
+    assert.deepEqual(resolveCodebuddyAutoFiles(directory), { cn: "cn-b.info" }, "没有登录的地域缺省");
+    assert.deepEqual(resolveCodebuddyAutoFiles(path.join(directory, "missing")), {});
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

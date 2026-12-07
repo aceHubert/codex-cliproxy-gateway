@@ -1,4 +1,4 @@
-import { remapUndeclaredToolName } from "@agent-proxy/llm-bridge";
+import { remapUndeclaredToolName, undeclaredToolFeedback, undeclaredToolNotice } from "@agent-proxy/llm-bridge";
 import type { ClientProtocol } from "@agent-proxy/plugin-api";
 import type { AgyToolMap } from "./request.ts";
 
@@ -13,6 +13,18 @@ import type { AgyToolMap } from "./request.ts";
  * function_call/custom_tool_call。
  */
 
+/** 未声明工具纠错续轮：整轮只产出无法映射的调用时，回放被吞调用（含原
+ * thoughtSignature）为 functionResponse 纠错结果并换 requestId 续轮；预算耗尽
+ * 回退公告降级。缺省保持公告降级的旧行为。 */
+export interface AgyUndeclaredContinuationHook {
+  /** 首次已发送的 agent 请求信封（含 request.contents）；驱动器克隆后追加纠错历史。 */
+  request: Json;
+  /** 以纠错后的信封重发上游（streamInfer）；失败抛错或返回非 ok 响应。 */
+  infer(body: Json, signal?: AbortSignal): Promise<Response>;
+  /** 续轮上限（0 到 2）；默认 1。 */
+  maxRetries?: number;
+}
+
 export interface AgyResponseOptions {
   model: string;
   tools: AgyToolMap;
@@ -22,6 +34,7 @@ export interface AgyResponseOptions {
   onComplete?: (response: Record<string, unknown>) => void;
   onChunk?: (chunk: string) => void;
   sanitizeError?: (error: Record<string, unknown>) => Record<string, unknown>;
+  undeclaredContinuation?: AgyUndeclaredContinuationHook;
 }
 
 type Json = Record<string, unknown>;
@@ -538,7 +551,7 @@ export async function createAgyResponse(upstream: Response, options: AgyResponse
 }
 
 async function streamResponses(body: ReadableStream<Uint8Array>, options: AgyResponseOptions): Promise<Response> {
-  const reader = body.getReader();
+  let reader = body.getReader();
   const blocks = new Map<string, Block>();
   const closedBlocks = new Set<Block>();
   const output: Json[] = [];
@@ -592,6 +605,10 @@ async function streamResponses(body: ReadableStream<Uint8Array>, options: AgyRes
 
   const pending: Json[] = [];
   function emit(value: Json): void { pending.push(value); }
+  /** 本轮被吞的未声明调用（含原始回放部件）；轮末统一裁决续轮或公告降级。 */
+  let suppressedCalls: Array<{ name: string; part: Json }> = [];
+  /** 本轮是否出现客户端可见的合法调用（工具或原生搜索标记）；出现即不允许纠错续轮。 */
+  let legEmittedClientCall = false;
 
   function ensureMessage(): MessageBlock {
     const existing = blocks.get("message");
@@ -650,9 +667,16 @@ async function streamResponses(body: ReadableStream<Uint8Array>, options: AgyRes
     const declaredName = options.tools.has(name) ? name : remapUndeclaredToolName(name, options.tools);
     const mapped = declaredName === undefined ? undefined : options.tools.get(declaredName);
     if (!mapped) {
-      appendMessageText("\n[网关] 已忽略上游调用的未声明工具，请仅使用已声明的工具。\n");
+      // 有纠错续轮钩子时缓冲为候选（含原 thoughtSignature，续轮回放需要），
+      // 轮末统一裁决；无钩子保持立即公告降级的旧行为。
+      if (options.undeclaredContinuation) {
+        suppressedCalls.push({ name, part: { functionCall: { name, args }, ...(signature ? { thoughtSignature: signature } : {}) } });
+      } else {
+        appendMessageText(undeclaredToolNotice(name));
+      }
       return;
     }
+    legEmittedClientCall = true;
     // 上游要求回放函数调用时携带 thoughtSignature：以 agn1: 信封放进 reasoning 项的
     // encrypted_content 随调用下发，客户端下一轮回传后由请求侧挂回 functionCall。
     if (signature) {
@@ -718,9 +742,18 @@ async function streamResponses(body: ReadableStream<Uint8Array>, options: AgyRes
       if (canceled) return;
       yield event("response.created", { response: snapshot("in_progress") });
       yield event("response.in_progress", { response: snapshot("in_progress") });
+      const maxRetries = options.undeclaredContinuation?.maxRetries ?? 1;
+      if (!Number.isSafeInteger(maxRetries) || maxRetries < 0 || maxRetries > 2) throw new Error("Antigravity 纠错续轮上限必须是 0 到 2 的整数");
+      let retries = maxRetries;
+      let continuationBody: Json | undefined;
+      while (true) {
       let toolIndex = 0;
       // 独立 thoughtSignature 可能跨帧到达，由紧接的调用消费，包括被忽略的调用。
       let pendingSignature: string | undefined;
+      finishReason = undefined;
+      blockReason = undefined;
+      suppressedCalls = [];
+      legEmittedClientCall = false;
       for await (const frame of readAgyFrames(reader)) {
         if (canceled) return;
         if (frame.error !== undefined) {
@@ -736,6 +769,7 @@ async function streamResponses(body: ReadableStream<Uint8Array>, options: AgyRes
         if (frame.agyWebSearch !== undefined) {
           // 内部调用的签名只在服务器续轮回放，不能误配给下一轮客户端函数。
           pendingSignature = undefined;
+          legEmittedClientCall = true;
           const search = record(frame.agyWebSearch, "agyWebSearch");
           const searchId = typeof search.id === "string" && search.id ? search.id : undefined;
           const query = typeof search.query === "string" ? search.query : undefined;
@@ -807,11 +841,46 @@ async function streamResponses(body: ReadableStream<Uint8Array>, options: AgyRes
         if (terminal && !canceled) yield terminal;
         return;
       }
+      // 纠错续轮裁决：整轮只产出被吞调用时回填纠错历史并换 requestId 重发，
+      // 复用 search-loop 的续轮语义（保留 sessionId、toolConfig ANY 翻 AUTO）。
+      if (options.undeclaredContinuation && suppressedCalls.length > 0 && !legEmittedClientCall && retries > 0) {
+        retries -= 1;
+        options.signal?.throwIfAborted();
+        continuationBody ??= structuredClone(options.undeclaredContinuation.request);
+        const inner = record(continuationBody.request, "agent 信封");
+        if (!Array.isArray(inner.contents)) throw new Error("Antigravity 纠错续轮缺少 contents");
+        const feedback = undeclaredToolFeedback(suppressedCalls, [...options.tools.keys()]);
+        const contents = inner.contents as unknown[];
+        contents.push(
+          { role: "model", parts: suppressedCalls.map((call) => structuredClone(call.part)) },
+          { role: "user", parts: suppressedCalls.map((call) => ({ functionResponse: { name: call.name, response: { output: feedback } } })) },
+        );
+        // 首轮显式要求调用工具时，续轮允许模型直接给出最终答案（toolConfig 可选，
+        // 用不抛错的守卫判断）。
+        const toolConfig = inner.toolConfig;
+        const callingConfig = toolConfig !== null && typeof toolConfig === "object" && !Array.isArray(toolConfig)
+          ? (toolConfig as Json).functionCallingConfig : undefined;
+        if (callingConfig !== null && typeof callingConfig === "object" && !Array.isArray(callingConfig)
+          && (callingConfig as Json).mode === "ANY") {
+          inner.toolConfig = { functionCallingConfig: { mode: "AUTO" } };
+        }
+        if (typeof continuationBody.requestId === "string") continuationBody.requestId = continuationBody.requestId.replace(/[^/]*$/, crypto.randomUUID());
+        const next = await options.undeclaredContinuation.infer(continuationBody, options.signal);
+        if (!next.ok || !next.body) throw new Error(`Antigravity 纠错续轮上游返回 HTTP ${next.status}`);
+        void reader.cancel().catch(() => undefined);
+        reader = next.body.getReader();
+        continue;
+      }
       const result: Json[] = [];
+      // 未续跑的被吞调用按统一公告降级；公告先于条目收尾，保持文本流次序。
+      for (const call of suppressedCalls) appendMessageText(undeclaredToolNotice(call.name));
+      for (const value of pending.splice(0)) result.push(value);
       closeBlocks(result);
       const terminal = finish(disposition.status);
       for (const value of result) yield value;
       if (terminal) yield terminal;
+      return;
+    }
     } catch (error) {
       const terminal = finish("failed", { code: "upstream_protocol_error", message: error instanceof Error ? error.message : String(error) });
       if (terminal && !canceled) yield terminal;

@@ -19,7 +19,7 @@ import { buildZcodeModelHeaders, createZcodeContexts, decorateZcodeBody, readZco
 import { translateZcodeRequest, ZcodeRequestError } from "./request.ts";
 import { createZcodeClientResponse, type ZcodeGatewayToolsHook } from "./response.ts";
 import { createStartPlanFetch, dressZcodeStartPlanBody, startPlanUpstreamUrl, zcodeStartPlanRefusalHint } from "./start-plan-request.ts";
-import { executeZcodeAnalyzeImage, matchZcodeAnalyzeImage } from "./vision.ts";
+import { executeZcodeAnalyzeImage, matchZcodeAnalyzeImage, type ZcodeGatewayCall } from "./vision.ts";
 import { isZcodeRecord } from "./wire.ts";
 
 
@@ -489,6 +489,28 @@ function buildZcodeAdapter(config: AgentConfig, dependencies: ZcodeDependencies 
         let gatewayTools: ZcodeGatewayToolsHook | undefined;
         let continuationLegs = 0;
         const visionAttemptNotes: string[] = [];
+        // 视觉续腿与未声明工具纠错续腿共用同一次上游重发：回放 tool_use/tool_result
+        // 消息对、逐次重新签名（ts/nonce/PoW 不可复用）并重发完整上游体。
+        const resumeUpstream = async (calls: Array<{ call: ZcodeGatewayCall; result: string }>): Promise<Response> => {
+          abort.signal.throwIfAborted();
+          const toolUses = calls.map(({ call }) => ({ type: "tool_use", id: call.id, name: call.name, input: call.input }));
+          const toolResults = calls.map(({ call, result }) => ({
+            type: "tool_result", tool_use_id: call.id, content: [{ type: "text", text: result }],
+          }));
+          (upstreamBody.messages as unknown[]).push({ role: "assistant", content: toolUses }, { role: "user", content: toolResults });
+          continuationLegs++;
+          const legHeaders = new Headers(headers);
+          if (signable) await clientSigning!.decorate(legHeaders, signingScope);
+          const response = await send(routedUrl, {
+            method: "POST", headers: legHeaders, body: JSON.stringify(upstreamBody), redirect: "manual", signal: abort.signal,
+          });
+          if (!response.ok) {
+            // 与执行信封同规则：先对完整正文脱敏、后截断，避免跨边界 key 前缀泄漏。
+            const text = redact(await response.text().catch(() => ""));
+            throw new Error(`续跑上游返回 HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ""}`);
+          }
+          return response;
+        };
         if (translated.vision) {
           gatewayTools = {
             maxContinuations: 3,
@@ -540,28 +562,7 @@ function buildZcodeAdapter(config: AgentConfig, dependencies: ZcodeDependencies 
                 throw new Error(redact(error instanceof Error ? error.message : String(error)));
               }
             },
-            nextUpstream: async (calls) => {
-              abort.signal.throwIfAborted();
-              // 把被吸收的调用与执行结果回放为上游 tool_use/tool_result 消息对。
-              const toolUses = calls.map(({ call }) => ({ type: "tool_use", id: call.id, name: call.name, input: call.input }));
-              const toolResults = calls.map(({ call, result }) => ({
-                type: "tool_result", tool_use_id: call.id, content: [{ type: "text", text: result }],
-              }));
-              (upstreamBody.messages as unknown[]).push({ role: "assistant", content: toolUses }, { role: "user", content: toolResults });
-              continuationLegs++;
-              // 续跑腿逐次重新签名（ts/nonce/PoW 不可复用）；签名失败按未签名继续。
-              const legHeaders = new Headers(headers);
-              if (signable) await clientSigning!.decorate(legHeaders, signingScope);
-              const response = await send(routedUrl, {
-                method: "POST", headers: legHeaders, body: JSON.stringify(upstreamBody), redirect: "manual", signal: abort.signal,
-              });
-              if (!response.ok) {
-                // 与执行信封同规则：先对完整正文脱敏、后截断，避免跨边界 key 前缀泄漏。
-                const text = redact(await response.text().catch(() => ""));
-                throw new Error(`续跑上游返回 HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ""}`);
-              }
-              return response;
-            },
+            nextUpstream: resumeUpstream,
           };
         }
         // 记录转换后真正发往上游的正文；未开启请求日志时不付出遍历脱敏的开销。
@@ -612,6 +613,7 @@ function buildZcodeAdapter(config: AgentConfig, dependencies: ZcodeDependencies 
         const response = await createZcodeClientResponse(to, upstream, {
           model: String(input.model), tools: translated.tools, stream, signal: abort.signal,
           gatewayTools,
+          undeclaredTools: { nextUpstream: resumeUpstream, maxRetries: 1 },
           sanitizeError: (error) => ({
             code: typeof error.code === "string" ? redact(error.code) : "upstream_error",
             message: typeof error.message === "string" ? redact(error.message) : "ZCode 上游响应失败",

@@ -11,6 +11,7 @@ import { runCli } from "../apps/gateway/src/cli.ts";
 import { GATEWAY_CONFIG_SCHEMA_URL, GATEWAY_CONFIG_VERSION } from "../apps/gateway/src/config.ts";
 import { resolvePaths } from "../apps/gateway/src/paths.ts";
 import test from "./host-test.ts";
+import { withIsolatedHome } from "./isolated-home.ts";
 
 
 function appServer(pid: number, overrides: Partial<ProcessIdentity> = {}): ProcessIdentity {
@@ -165,9 +166,12 @@ test("models 模式参数统一引导迁移到 config", async () => {
 });
 
 test("config upstream-only 要求 on 或 off，restart-codex 要求同时修改配置", async () => {
-  await assert.rejects(runCli(["config", "--upstream-only"]), /--upstream-only requires a value/);
-  await assert.rejects(runCli(["config", "--upstream-only", "true"]), /--upstream-only expects on or off/);
-  await assert.rejects(runCli(["config", "--restart-codex"]), /config --restart-codex requires a configuration change/);
+  // runCli 的前置配置同步早于命令自己的取值校验：隔离 HOME，注定失败的调用不改动真实安装。
+  await withIsolatedHome(async () => {
+    await assert.rejects(runCli(["config", "--upstream-only"]), /--upstream-only requires a value/);
+    await assert.rejects(runCli(["config", "--upstream-only", "true"]), /--upstream-only expects on or off/);
+    await assert.rejects(runCli(["config", "--restart-codex"]), /config --restart-codex requires a configuration change/);
+  });
 });
 
 test("unknown options are rejected instead of silently ignored", async () => {

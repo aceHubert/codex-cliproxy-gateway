@@ -1264,3 +1264,65 @@ test("anthropic 出口流式正常完成回归", async () => {
     assert.ok(text.includes("event: message_stop"));
   });
 });
+
+test("ZCode 整腿只调用未声明工具时，纠错续腿同轮改用已声明工具", async () => {
+  await fixture(async ({ create }) => {
+    const anthropicSse = (frames: Json[]): Response => new Response(
+      frames.map((item) => `event: ${item.type}\ndata: ${JSON.stringify(item)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+    const inferBodies: Json[] = [];
+    let inferCount = 0;
+    const handler = create({
+      fetch: async (url, init) => {
+        if (!String(url).endsWith("/v1/messages")) throw new Error(`未模拟的 zcode 上游调用：${String(url)}`);
+        inferBodies.push(JSON.parse(String(init.body)));
+        inferCount += 1;
+        if (inferCount === 1) {
+          return anthropicSse([
+            { type: "message_start", message: { id: "msg_leg1", usage: { input_tokens: 7, output_tokens: 0 } } },
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "我查一下。" } },
+            { type: "content_block_stop", index: 0 },
+            { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "call_bad", name: "tool_functions___exec_command", input: { q: 1 } } },
+            { type: "content_block_stop", index: 1 },
+            { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 4 } },
+            { type: "message_stop" },
+          ]);
+        }
+        return anthropicSse([
+          { type: "message_start", message: { id: "msg_leg2", usage: { input_tokens: 9, output_tokens: 0 } } },
+          { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call_ok", name: "edit", input: { path: "a.txt" } } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 4 } },
+          { type: "message_stop" },
+        ]);
+      },
+    });
+    const response = await handler(request("zcode/glm-5.3", {
+      stream: true,
+      input: [{ type: "message", role: "user", content: "查一下" }],
+      tools: [{ type: "function", name: "edit", parameters: { type: "object", properties: { path: { type: "string" } } } }],
+    }));
+    assert.equal(response.status, 200);
+    const result = await decoded(response);
+
+    // 首腿 + 一次纠错续腿；续腿体回放 tool_use/tool_result 消息对。
+    assert.equal(inferBodies.length, 2);
+    const messages = inferBodies[1]!.messages as Json[];
+    const assistant = messages.find((message) => Array.isArray(message.content) && (message.content as Json[]).some((part) => part.type === "tool_use" && part.name === "tool_functions___exec_command"));
+    assert.ok(assistant, "续腿体必须回放被吞调用");
+    assert.equal(assistant.role, "assistant");
+    const user = messages.find((message) => Array.isArray(message.content) && (message.content as Json[]).some((part) => part.type === "tool_result"));
+    assert.ok(user);
+    const resultPart = (user.content as Json[]).find((part) => part.type === "tool_result")!;
+    assert.equal(resultPart.tool_use_id, "call_bad");
+    assert.match(String((resultPart.content as Json[])[0]!.text), /可用工具：edit/);
+
+    // 客户端收到合法调用（还原原始名 edit）且回合正常完成，公告不外泄。
+    const call = (result.output as Json[]).find((item) => item.type === "function_call");
+    assert.ok(call, "续腿后的合法调用必须外发");
+    assert.equal(call.name, "edit");
+    assert.equal(result.status, "completed");
+    assert.ok(!JSON.stringify(result).includes("未声明的工具"), "续腿成功不外泄公告");
+  });
+});

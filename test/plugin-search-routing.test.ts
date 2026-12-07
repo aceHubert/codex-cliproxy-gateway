@@ -157,7 +157,8 @@ test("Alpha Search 继续原样转发普通模型和压缩 body", TIMEOUT, async
     assert.equal(new URL(forwarded!.url).pathname, "/v1/alpha/search");
     assert.equal(forwarded!.url, "http://cliproxy.invalid/v1/alpha/search");
     assert.equal(forwarded!.headers.get("content-encoding"), "zstd");
-    assert.deepEqual(new Uint8Array(await forwarded!.arrayBuffer()), bytes, "普通模型的压缩请求体保持原始字节");
+    // 运行时可能返回 Buffer 或裸 Uint8Array：按字节内容比较，不比较原型。
+    assert.deepEqual(new Uint8Array(await forwarded!.arrayBuffer()), new Uint8Array(bytes), "普通模型的压缩请求体保持原始字节");
   } finally {
     handler.close();
     globalThis.fetch = originalFetch;

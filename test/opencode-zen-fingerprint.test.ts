@@ -313,3 +313,58 @@ test("工具名黑名单对破除：CreateWorkflow+GetWorkflowRun 同场时打�
   assert.ok(!renamedPlain.toLowerCase().includes("wait_agent"));
   assert.equal(codexPlain.renames.get(renamedPlain), "wait_agent");
 });
+
+test("工具特征黑名单破除：Read(file_path)/Edit(old_string/new_string) 改名而官方 read/edit 保留", () => {
+  const result = breakOpencodeZenBlockedToolNamePairs({
+    messages: [
+      { role: "user", content: "hi" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "call_1", type: "function", function: { name: "Read", arguments: '{"file_path":"/tmp/a"}' } },
+          { id: "call_2", type: "function", function: { name: "Edit", arguments: '{"old_string":"a","new_string":"b"}' } },
+          { id: "call_3", type: "function", function: { name: "read", arguments: '{"filePath":"/tmp/a"}' } },
+        ],
+      },
+    ],
+    tools: [
+      { type: "function", function: { name: "Read", parameters: { type: "object", properties: { file_path: { type: "string" } } } } },
+      { type: "function", function: { name: "Edit", parameters: { type: "object", properties: { old_string: { type: "string" } } } } },
+      { type: "function", function: { name: "read", parameters: { type: "object", properties: { filePath: { type: "string" } } } } },
+      { type: "function", function: { name: "edit", parameters: { type: "object", properties: { oldString: { type: "string" }, newString: { type: "string" } } } } },
+    ],
+  });
+  assert.equal(result.renames.get("Read_z"), "Read");
+  assert.equal(result.renames.get("Edit_z"), "Edit");
+  assert.equal(result.renames.size, 2);
+  const names = (result.body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+  assert.deepEqual(names, ["Read_z", "Edit_z", "read", "edit"]);
+  const historyCalls = ((result.body.messages as Array<{ tool_calls?: Array<{ function: { name: string } }> }>)[1]!.tool_calls ?? [])
+    .map((c) => c.function.name);
+  assert.deepEqual(historyCalls, ["Read_z", "Edit_z", "read"]);
+
+  // Responses 扁平形状 + new_string 单属性 + 冲突序号。
+  const flat = breakOpencodeZenBlockedToolNamePairs({
+    input: [
+      { type: "function_call", call_id: "c1", name: "Edit", arguments: "{}" },
+    ],
+    tools: [
+      { type: "function", name: "Edit", parameters: { type: "object", properties: { new_string: { type: "string" } } } },
+      { type: "function", name: "Edit_z", parameters: { type: "object", properties: {} } },
+    ],
+  });
+  assert.equal(flat.renames.get("Edit_z_2"), "Edit");
+  assert.equal((flat.body.input as Array<{ name: string }>)[0]!.name, "Edit_z_2");
+
+  // 不含目标参数名的 Read/Edit 原样直返。
+  const safeInput = {
+    tools: [
+      { type: "function", function: { name: "Read", parameters: { type: "object", properties: { path: { type: "string" } } } } },
+      { type: "function", function: { name: "Edit", parameters: { type: "object", properties: { file_path: { type: "string" } } } } },
+    ],
+  };
+  const safe = breakOpencodeZenBlockedToolNamePairs(safeInput);
+  assert.equal(safe.body, safeInput);
+  assert.equal(safe.renames.size, 0);
+});

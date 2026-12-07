@@ -309,6 +309,7 @@ ultra 与 ultra-zai 子树，并在请求日志及错误正文中遮蔽该凭据
 
 | 日期 | 客户端 | 变更 |
 | --- | --- | --- |
+| 2026-11-17 | opencode-zen | 工具名+参数名指纹门禁发现与适配：实测 ZCode 3.18.0（无旧版 workflow 工具）的 `Read`（大小写不敏感）+ `file_path` 参数、与 `Edit`（大小写不敏感）+ `old_string`/`new_string` 参数会各自单独触发 429 `FreeUsageLimitError`（同负载在 Codex 正常）；OpenCode 官方 `read`（`filePath`）与 `edit`（`oldString`/`newString`）不受影响。`fingerprint.ts` 新增 `OPENCODE_ZEN_BLOCKED_TOOL_SIGNATURES` 在 `breakOpencodeZenBlockedToolNamePairs` 内对命中工具追加 `_z` 后缀（冲突追加 `_2`…）并同步改写历史消息中的调用名，响应侧通过 `ToolIdentityMap` 还原；ZCode 完整 153 工具原请求真机 200 复验 |
 | 2026-11-13 | agy | UA 更新为官方目录请求实测的 1.5.7 / 1019769835，恢复 Orchestrator (Argon)；纠正从 Go 编译器构建号推导 AGY changelist 的方法。仅更换 UA 即获得新目录条目，提示词快照保持原值 |
 | 2026-10-09 | 全部 | 初版：四客户端指纹数据拆分到各自模块，source/notes 收敛至本文件 |
 | 2026-10-09 | zcode | UA 去掉 `ai-sdk/anthropic/3.0.81` 后缀（3.14.5 实流已无）；校准 appVersion 3.14.5；补 agent/标题/网页搜索三个内置提示词 |

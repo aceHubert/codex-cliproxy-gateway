@@ -1,6 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
-import { logGatewayError, logRequestSummary } from "./process-log.ts";
-import { httpLogFile, localTime, logGroupFromPath, logRealtimeEvent, type LogFileRef, type RequestLogSink } from "./request-log.ts";
+import http from "node:http";
+import https from "node:https";
+import { appendProcessLog, logGatewayError, logRequestSummary } from "./process-log.ts";
+import { httpLogFile, localTime, logGroupFromPath, logRealtimeEvent, maskedHeaders, type LogFileRef, type RequestLogSink } from "./request-log.ts";
 import { ThreadRoutingCapacityError, ThreadRoutingError, type ThreadRouteKind } from "./thread-routing.ts";
 import { MOUNT_PATH,OFFICIAL_BASE_URL, type GatewayConfig } from "./types.ts";
 import type { WebSocketSession } from "@agent-proxy/plugin-api";
@@ -74,6 +77,8 @@ export interface RealtimeSocketData extends RealtimeWebSocketTarget {
   noteTurnId?: (turnId: string) => void;
   /** 客户端请求路径（pathname+search）；WS 成功桥接不走 HTTP 日志包装层，进程日志摘要用它。 */
   clientUrl?: string;
+  /** 客户端 session-id（诊断日志对齐用）。 */
+  sessionId?: string;
   /** 拨号开始时刻；会话关闭时用它计算总时长。 */
   startedAt?: number;
   /** 握手请求时间（localTime 格式），进程日志摘要条目的时间戳。 */
@@ -482,6 +487,114 @@ export function dialUpstreamWebSocket(
   });
 }
 
+export interface WebSocketHandshakeProbeResult {
+  status?: number;
+  upgraded?: boolean;
+  retryAfter?: string;
+  retryAfterMs?: string;
+  headers?: Record<string, string>;
+  bodySnippet?: string;
+  error?: string;
+}
+
+function normalizeNodeHeaders(raw: http.IncomingHttpHeaders): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue;
+    result[key.toLowerCase()] = Array.isArray(value) ? value.join(", ") : value;
+  }
+  return result;
+}
+
+/**
+ * 临时诊断探针：Bun 原生 WebSocket 握手失败时不暴露 HTTP 状态码和响应头，
+ * 仅在 dialUpstreamWebSocket 失败后补发一次只读 Upgrade 探针，抓取上游真实的
+ * HTTP status、retry-after / retry-after-ms 及脱敏响应头，绝不抛错、不改写主流程。
+ */
+export function probeUpstreamWebSocketHandshake(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 3_000,
+): Promise<WebSocketHandshakeProbeResult> {
+  let target: URL;
+  try {
+    target = new URL(url);
+    if (target.protocol === "wss:") target.protocol = "https:";
+    else if (target.protocol === "ws:") target.protocol = "http:";
+    else return Promise.resolve({ error: `unsupported scheme: ${target.protocol}` });
+  } catch (error) {
+    return Promise.resolve({ error: error instanceof Error ? error.message : String(error) });
+  }
+  const requestFn = target.protocol === "https:" ? https.request : http.request;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: WebSocketHandshakeProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const req = requestFn(target, {
+      method: "GET",
+      headers: {
+        ...headers,
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": crypto.randomBytes(16).toString("base64"),
+      },
+    });
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish({ error: `probe timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    req.on("response", (res) => {
+      const normalized = normalizeNodeHeaders(res.headers);
+      const masked = maskedHeaders(normalized);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on("data", (chunk: Buffer | string) => {
+        if (total >= 512) return;
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        chunks.push(buf);
+        total += buf.byteLength;
+      });
+      res.on("end", () => {
+        finish({
+          status: res.statusCode,
+          retryAfter: normalized["retry-after"],
+          retryAfterMs: normalized["retry-after-ms"],
+          headers: masked,
+          bodySnippet: chunks.length > 0 ? Buffer.concat(chunks).toString("utf8").slice(0, 512) : undefined,
+        });
+      });
+      res.on("error", () => {
+        finish({
+          status: res.statusCode,
+          retryAfter: normalized["retry-after"],
+          retryAfterMs: normalized["retry-after-ms"],
+          headers: masked,
+        });
+      });
+    });
+    req.on("upgrade", (res, socket) => {
+      const normalized = normalizeNodeHeaders(res.headers);
+      socket.destroy();
+      finish({
+        status: res.statusCode ?? 101,
+        upgraded: true,
+        retryAfter: normalized["retry-after"],
+        retryAfterMs: normalized["retry-after-ms"],
+        headers: maskedHeaders(normalized),
+      });
+    });
+    req.on("error", (error) => {
+      finish({ error: error.message });
+    });
+    req.end();
+  });
+}
+
 export function realtimeWebSocketTarget(request: Request, config: GatewayConfig): RealtimeWebSocketTarget | null {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return null;
   const incoming = new URL(request.url);
@@ -526,6 +639,149 @@ function closeCode(code: number, fallback = 1011): number {
 
 function frameBytes(frame: string | Uint8Array): number {
   return typeof frame === "string" ? Buffer.byteLength(frame) : frame.byteLength;
+}
+
+/** 上游过载类错误码：带 retry-after，客户端会照它退避，值得缩短。 */
+const OVERLOAD_RETRY_MOD_SECONDS = 15;
+const OVERLOAD_RETRY_FLOOR_SECONDS = 10;
+
+/** max(原值 % 15, 10) 且永不拉长：原值本身低于下限时保持原值。 */
+function shortenedOverloadSeconds(originalSeconds: number): number {
+  return Math.min(originalSeconds, Math.max(originalSeconds % OVERLOAD_RETRY_MOD_SECONDS, OVERLOAD_RETRY_FLOOR_SECONDS));
+}
+
+/**
+ * 改写 error JSON 里的 retry-after / retry-after-ms（定点替换两个字段，带引号或裸数字
+ * 都兼容，键名带结尾引号不会误伤 "retry-after-ms"），帧的其余字节不动；不适用返回 null。
+ * 不限定错误码与数值：流内 error 带 retry-after 即服务端明示"冷却 N 秒可重试"（历史
+ * 51 帧里 retry-after 与 server_is_overloaded 一一对应），一律改写；停止重试交给客户端
+ * 自身的尝试预算。
+ */
+function rewriteOverloadErrorJson(
+  frame: string,
+): { next: string; originalSeconds: number; shortenedSeconds: number } | null {
+  const parsed = parseJsonRecord(frame);
+  if (!parsed || parsed.type !== "error") return null;
+  const error = isRecord(parsed.error) ? parsed.error : undefined;
+  const headers = error && isRecord(error.headers) ? error.headers : undefined;
+  const retryAfter = headers?.["retry-after"];
+  if (typeof retryAfter !== "string" && typeof retryAfter !== "number") return null;
+  const originalSeconds = Number.parseInt(String(retryAfter), 10);
+  if (!Number.isFinite(originalSeconds) || originalSeconds <= 0) return null;
+  const shortenedSeconds = shortenedOverloadSeconds(originalSeconds);
+  const next = frame
+    .replace(/("retry-after":)"?\d+"?/, `$1"${shortenedSeconds}"`)
+    .replace(/("retry-after-ms":)"?\d+"?/, `$1"${shortenedSeconds * 1000}"`);
+  if (next === frame) return null;
+  return { next, originalSeconds, shortenedSeconds };
+}
+
+/**
+ * 过载退避缩短（WS 帧版）：retry-after 实测 305–373s，Codex 客户端严格照办（实测 373s
+ * 后分秒不差重试），一轮连拒两次就是 12 分钟纯等待。这里改写成 max(原值 % 60, 30) 秒：
+ * 准入判定并不按冷却严格解锁（实测提前 71s 重试即成功），更频繁重试能更早撞进放行窗口。
+ */
+export function shortenOverloadRetry(data: RealtimeSocketData, frame: string): string {
+  const rewritten = rewriteOverloadErrorJson(frame);
+  if (!rewritten) return frame;
+  logRealtimeEvent(data.log, data.logFile ?? httpLogFile("realtime"), {
+    event: "ws-retry-shortened",
+    url: data.url,
+    detail: {
+      originalSeconds: rewritten.originalSeconds,
+      shortenedSeconds: rewritten.shortenedSeconds,
+    },
+  });
+  appendProcessLog(data.log?.processLog, `--${localTime()}-- [diag:overload-retry] ws-retry-shortened ${JSON.stringify({
+    path: data.clientUrl?.split("?")[0],
+    sessionId: data.sessionId,
+    originalSeconds: rewritten.originalSeconds,
+    shortenedSeconds: rewritten.shortenedSeconds,
+  })}`);
+  return rewritten.next;
+}
+
+/** HTTP 响应头版：429/503 的 Retry-After 用同一公式改写，解析失败原样返回。 */
+export function shortenOverloadRetryHeaderSeconds(value: string): string {
+  const seconds = Number.parseInt(value, 10);
+  if (!Number.isFinite(seconds) || seconds <= 0) return value;
+  return String(shortenedOverloadSeconds(seconds));
+}
+
+/** 非流式响应体版（429/503 的 JSON error 体），连击超限回落原文。 */
+export function shortenOverloadRetryText(text: string): string {
+  const rewritten = rewriteOverloadErrorJson(text);
+  if (!rewritten) return text;
+  return rewritten.next;
+}
+
+export interface SseOverloadRetryDiagnostic {
+  applied: boolean;
+  code?: string;
+  originalSeconds?: number;
+  shortenedSeconds?: number;
+}
+
+/**
+ * 过载退避缩短（SSE 流版）：过载错误在 HTTP 200 的流内以 `data: {"type":"error",...}`
+ * 出现。逐行扫描，命中即改写，其余字节原样转发；跨 chunk 断行缓冲，\r\n 按原样保留。
+ */
+export function shortenOverloadRetrySseBody(
+  body: ReadableStream<Uint8Array>,
+  onDiagnostic?: (info: SseOverloadRetryDiagnostic) => void,
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffer = "";
+  const rewriteLine = (line: string): string => {
+    const crlf = line.endsWith("\r");
+    const bare = crlf ? line.slice(0, -1) : line;
+    let next = bare;
+    if (bare.startsWith("data:")) {
+      const payload = bare.slice(5).trimStart();
+      if (!payload.startsWith("{")) return line;
+      const rewritten = rewriteOverloadErrorJson(payload);
+      if (rewritten) {
+        next = `data: ${rewritten.next}`;
+        if (onDiagnostic) {
+          const parsed = parseJsonRecord(payload);
+          const error = parsed && isRecord(parsed.error) ? parsed.error : undefined;
+          onDiagnostic({
+            applied: true,
+            code: typeof error?.code === "string" ? error.code : undefined,
+            originalSeconds: rewritten.originalSeconds,
+            shortenedSeconds: rewritten.shortenedSeconds,
+          });
+        }
+      } else if (onDiagnostic) {
+        const parsed = parseJsonRecord(payload);
+        if (parsed?.type === "error") {
+          const error = isRecord(parsed.error) ? parsed.error : undefined;
+          onDiagnostic({
+            applied: false,
+            code: typeof error?.code === "string" ? error.code : undefined,
+          });
+        }
+      }
+    }
+    return crlf ? `${next}\r` : next;
+  };
+  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let index = buffer.indexOf("\n");
+      while (index >= 0) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        controller.enqueue(encoder.encode(`${rewriteLine(line)}\n`));
+        index = buffer.indexOf("\n");
+      }
+    },
+    flush(controller) {
+      buffer += decoder.decode();
+      if (buffer) controller.enqueue(encoder.encode(rewriteLine(buffer)));
+    },
+  }));
 }
 
 function sendToClient(ws: Bun.ServerWebSocket<RealtimeSocketData>, data: unknown): void {
@@ -577,7 +833,7 @@ export const realtimeWebSocketHandler: Bun.WebSocketHandler<RealtimeSocketData> 
               ? event.data.byteLength
               : 0,
       });
-      sendToClient(ws, event.data);
+      sendToClient(ws, typeof event.data === "string" ? shortenOverloadRetry(ws.data, event.data) : event.data);
     };
     upstream.onerror = () => {
       logRealtimeEvent(ws.data.log, ws.data.logFile ?? httpLogFile("realtime"), {
@@ -734,6 +990,13 @@ export const realtimeWebSocketHandler: Bun.WebSocketHandler<RealtimeSocketData> 
       url: ws.data.url,
       detail: { code, reason, pendingFrames: ws.data.queue.length },
     });
+    appendProcessLog(ws.data.log?.processLog, `--${localTime()}-- [diag:overload-retry] ws-client-close ${JSON.stringify({
+      path: ws.data.clientUrl?.split("?")[0],
+      sessionId: ws.data.sessionId,
+      code,
+      reason,
+      durationMs: ws.data.startedAt === undefined ? undefined : Date.now() - ws.data.startedAt,
+    })}`);
     // WS 成功桥接在 startGateway fetch 层返回，绕过 HTTP 日志包装层：若不在此补摘要，
     // Codex 主流量（Responses-over-WebSocket）不会出现在 gateway.log，进程日志看起来像停写。
     // 101 即协议升级状态，与 HTTP 请求摘要同格式、同一 maxGatewayLogBytes 约束。

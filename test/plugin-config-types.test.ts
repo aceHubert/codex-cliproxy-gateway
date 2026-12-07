@@ -85,6 +85,20 @@ test("网关统一校验开关，禁用插件不要求环回监听但账号配�
   };
   assert.doesNotThrow(() => validateConfiguredPlugins(disabled));
   assert.throws(() => validateConfiguredPlugins({ ...disabled, codebuddyAccount: "../escape.info" }), /codebuddyAccount/);
+  // 按地域对象：每个地域只接受 auto 或该地域的账号值——跨地域的账号、裸 uid、未知地域
+  // 键、路径形状与非字符串一律拒绝；合法对象（可只写一个地域）通过。
+  for (const codebuddyAccount of [
+    { cn: "intl-cli:uid-1" }, { intl: "cn-cli:uid-1" }, { cn: "uid-1" }, { us: "auto" },
+    { cn: "../escape.info" }, { cn: 1 }, { cn: "auto", intl: null }, [],
+  ]) {
+    assert.throws(
+      () => validateConfiguredPlugins({ ...disabled, codebuddyAccount } as GatewayConfig),
+      /codebuddyAccount/,
+      JSON.stringify(codebuddyAccount),
+    );
+  }
+  assert.doesNotThrow(() => validateConfiguredPlugins({ ...disabled, codebuddyAccount: { cn: "auto", intl: "intl-cli:uid-1" } }));
+  assert.doesNotThrow(() => validateConfiguredPlugins({ ...disabled, codebuddyAccount: { cn: "cn-work:uid-1" } }));
   for (const key of ["zcode", "codebuddy", "qoder", "agy", "opencodeZen"] as const) {
     assert.throws(() => validateConfiguredPlugins({ ...disabled, [key]: true }), /环回/, key);
     assert.throws(() => validateConfiguredPlugins({ ...disabled, [key]: "on" }), /boolean/, key);

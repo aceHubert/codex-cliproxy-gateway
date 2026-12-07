@@ -12,10 +12,14 @@ import {
   dialUpstreamWebSocket,
   forwardedHeaders,
   isRealtimeCallRequest,
+  probeUpstreamWebSocketHandshake,
   proxyRealtimeCall,
   realtimeAccessError,
   realtimeWebSocketHandler,
   realtimeWebSocketTarget,
+  shortenOverloadRetryHeaderSeconds,
+  shortenOverloadRetrySseBody,
+  shortenOverloadRetryText,
   websocketUrl, type RealtimeProviderMode, type RealtimeSocketData, type ResponseFrameAction
 } from "./realtime.ts";
 import {
@@ -985,6 +989,50 @@ export type ModelGatewayHandler = ((request: Request) => Promise<Response>) & {
   modelsReady(): Promise<void>;
 };
 
+/**
+ * 实时目录等待上限：目录刷新走网络（实测 TUN 网络劣化时可挂 ~10 分钟），挂起时回退
+ * 插件本地缓存。/models 是 codex 重连的前置步骤，它不回来客户端就不发真正的请求，
+ * 所以这个端点绝不允许无限等待。
+ */
+const CATALOG_REQUEST_TIMEOUT_MS = 20_000;
+
+export async function catalogWithCacheFallback(
+  registry: Pick<PluginRegistry, "plugins">,
+  processLog: ProcessLogTarget | undefined,
+  mountPath: string,
+  live: () => Promise<ModelCatalog>,
+  timeoutMs = CATALOG_REQUEST_TIMEOUT_MS,
+): Promise<ModelCatalog> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      live(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`catalog fetch timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } catch {
+    logGatewayError(processLog, {
+      requestTime: localTime(), method: "GET", url: `${mountPath}/models`, status: 504,
+      message: `实时模型目录 ${timeoutMs / 1000}s 未返回；本次改用插件本地缓存目录。`,
+    });
+    // 缓存读取同样不给无限等待：实测网络劣化时个别插件的 getCatalog 也会挂，
+    // 单插件 5s 拿不到就按空目录处理——绝不允许 /models 挂死。
+    const cached = await Promise.all(registry.plugins.map((plugin) => {
+      let cacheTimer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        Promise.resolve(plugin.getCatalog()),
+        new Promise<ModelCatalog>((resolve) => {
+          cacheTimer = setTimeout(() => resolve({ models: [] }), 5_000);
+        }),
+      ]).finally(() => clearTimeout(cacheTimer)).catch(() => ({ models: [] } as ModelCatalog));
+    }));
+    return { models: cached.flatMap((catalog) => catalog.models) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 启动与配置热加载允许未登录的插件缺席；注册表仍保留严格的目录契约。 */
 async function availablePluginCatalog(
   registry: PluginRegistry,
@@ -1035,7 +1083,8 @@ export function createPluginGatewayHandler(
   let closed = false;
   let ready: Promise<void> | undefined;
   const modelsReady = (): Promise<void> => ready ??= registry.ready().then(() =>
-    config.upstreamOnly === true ? availablePluginCatalog(registry, processLog, mountPath, "startup") : registry.getCatalog()).then((catalog) => {
+    catalogWithCacheFallback(registry, processLog, mountPath, () =>
+      config.upstreamOnly === true ? availablePluginCatalog(registry, processLog, mountPath, "startup") : registry.getCatalog())).then((catalog) => {
     if (!closed && runtimePaths && config.upstreamOnly === true) {
       writeStaticCatalog(runtimePaths, config, catalog.models, ownsLocalModel);
     }
@@ -1111,7 +1160,8 @@ export function createPluginGatewayHandler(
 
     if (incomingUrl.pathname === `${mountPath}/models` && request.method === "GET") {
       return catalogModelsResponse(request, config, clientVersionFile, registry,
-        config.upstreamOnly === true ? { models: [] } : await registry.getCatalog(),
+        await catalogWithCacheFallback(registry, processLog, mountPath,
+          () => (config.upstreamOnly === true ? Promise.resolve({ models: [] }) : registry.getCatalog())),
         codexCatalogFile(effectivePaths), ownsLocalModel, effectivePaths);
     }
 
@@ -1384,6 +1434,72 @@ export function createPluginGatewayHandler(
         redirect: "manual",
         signal: request.signal,
       });
+      // 过载退避缩短（HTTP 版）：429/503 连同 Retry-After 头一起改写；只有响应体确实是
+      // 过载错误（error JSON 命中可缩短错误码）才动头，其他上游的 429 不受影响。
+      const retryAfterHeader = upstream.headers.get("retry-after");
+      const retryAfterMsHeader = upstream.headers.get("retry-after-ms");
+      if ((upstream.status === 429 || upstream.status === 503) && retryAfterHeader) {
+        const text = await upstream.text();
+        const shortened = shortenOverloadRetryText(text);
+        const headers = copyResponseHeaders(upstream);
+        headers.delete("content-length");
+        const headerShortenerApplied = shortened !== text;
+        if (headerShortenerApplied) headers.set("retry-after", shortenOverloadRetryHeaderSeconds(retryAfterHeader));
+        appendProcessLog(processLog, `--${localTime()}-- [diag:overload-retry] http-overload-retry ${JSON.stringify({
+          method: request.method,
+          path: incomingUrl.pathname,
+          status: upstream.status,
+          upstreamRetryAfter: retryAfterHeader,
+          upstreamRetryAfterMs: retryAfterMsHeader,
+          bodyShortened: headerShortenerApplied,
+          headerShortenerApplied,
+          clientRetryAfter: headers.get("retry-after"),
+          clientRetryAfterMs: headers.get("retry-after-ms"),
+        })}`);
+        return new Response(shortened, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers,
+        });
+      }
+      if (upstream.status === 429 || upstream.status === 503) {
+        appendProcessLog(processLog, `--${localTime()}-- [diag:overload-retry] http-overload-retry ${JSON.stringify({
+          method: request.method,
+          path: incomingUrl.pathname,
+          status: upstream.status,
+          upstreamRetryAfter: retryAfterHeader,
+          upstreamRetryAfterMs: retryAfterMsHeader,
+          bodyShortened: false,
+          headerShortenerApplied: false,
+          reason: "missing-retry-after-header",
+        })}`);
+      }
+      // 过载退避缩短（SSE 版）：HTTP 200 流内的 error 事件逐行改写，其余字节原样转发。
+      if (upstream.body && (upstream.headers.get("content-type") ?? "").includes("text/event-stream")) {
+        if (retryAfterHeader || retryAfterMsHeader) {
+          appendProcessLog(processLog, `--${localTime()}-- [diag:overload-retry] sse-response-headers ${JSON.stringify({
+            method: request.method,
+            path: incomingUrl.pathname,
+            status: upstream.status,
+            upstreamRetryAfter: retryAfterHeader,
+            upstreamRetryAfterMs: retryAfterMsHeader,
+            headerShortenerApplied: false,
+          })}`);
+        }
+        return new Response(shortenOverloadRetrySseBody(upstream.body, (info) => {
+          appendProcessLog(processLog, `--${localTime()}-- [diag:overload-retry] sse-overload-retry ${JSON.stringify({
+            method: request.method,
+            path: incomingUrl.pathname,
+            status: upstream.status,
+            ...info,
+            headerShortenerApplied: false,
+          })}`);
+        }), {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: copyResponseHeaders(upstream),
+        });
+      }
       return new Response(upstream.body, {
         status: upstream.status,
         statusText: upstream.statusText,
@@ -1523,12 +1639,14 @@ async function bridgeUpstreamWebSocket(
   },
   sink: RequestLogSink | undefined,
   dialFailureResponse: (error: Error) => Response,
+  processLog?: ProcessLogTarget,
 ): Promise<Response | undefined> {
   const incoming = new URL(request.url);
   const logGroup = logGroupFromPath(incoming.pathname);
+  const sessionId = request.headers.get("session-id") ?? undefined;
   // 整条 WebSocket 会话共用一个文件：多条连接（含 subagent 的 thread）共享 session-id，
   // 按它聚合能把此前每秒一个文件的碎片收敛成每会话一个。
-  const logFile = websocketLogFile(logGroup, request.headers.get("session-id") ?? undefined);
+  const logFile = websocketLogFile(logGroup, sessionId);
   // 会话期间文件持续被追加，裁剪必须跳过它，否则会删掉进程正握着的 inode。
   const releaseLog = sink ? retainLogFile(sink.dir, logFile) : undefined;
   const startedAt = Date.now();
@@ -1547,6 +1665,7 @@ async function bridgeUpstreamWebSocket(
     handleResponseFrame: target.handleResponseFrame,
     pluginModelFamily: target.pluginModelFamily,
     clientUrl: incoming.pathname + incoming.search,
+    sessionId,
     requestTime: localTime(),
     startedAt,
   };
@@ -1555,18 +1674,45 @@ async function bridgeUpstreamWebSocket(
     upstream = await dialUpstreamWebSocket(target.url, target.headers);
   } catch (cause) {
     const error = cause instanceof Error ? cause : new Error(String(cause));
+    const durationMs = Date.now() - startedAt;
+    const probe = error.message.includes("timed out")
+      ? { error: "skipped-after-dial-timeout" }
+      : await probeUpstreamWebSocketHandshake(target.url, target.headers);
+    const failureResponse = dialFailureResponse(error);
+    const clientHeadersRaw: Record<string, string> = {};
+    failureResponse.headers.forEach((value, key) => { clientHeadersRaw[key.toLowerCase()] = value; });
+    const clientResponseHeaders = maskedHeaders(clientHeadersRaw);
+    const diagProcessLog = sink?.processLog ?? processLog;
     logRealtimeEvent(sink, logFile, {
       event: "ws-dial-failed",
       url: target.url,
       // 握手请求不经过 logging wrapper，转发的头只能在这里留痕。
       detail: {
-        durationMs: Date.now() - startedAt,
+        durationMs,
         error: `${error.name}: ${error.message}`,
         headers: maskedHeaders(target.headers),
+        upstreamProbe: probe,
+        clientResponseStatus: failureResponse.status,
+        clientResponseHeaders,
       },
     });
+    appendProcessLog(diagProcessLog, `--${localTime()}-- [diag:overload-retry] ws-dial-failed ${JSON.stringify({
+      path: incoming.pathname,
+      sessionId,
+      routeKind: target.routeKind ?? "realtime",
+      durationMs,
+      error: error.message,
+      upstreamStatus: probe.status,
+      upstreamRetryAfter: probe.retryAfter ?? null,
+      upstreamRetryAfterMs: probe.retryAfterMs ?? null,
+      upstreamHeaders: probe.headers,
+      upstreamBodySnippet: probe.bodySnippet,
+      upstreamProbeError: probe.error,
+      clientResponseStatus: failureResponse.status,
+      clientResponseHeaders,
+    })}`);
     releaseLog?.();
-    return dialFailureResponse(error);
+    return failureResponse;
   }
   logRealtimeEvent(sink, logFile, {
     event: "ws-dial",
@@ -1631,8 +1777,35 @@ export function startPluginGateway(
       idleTimeout: 255,
       async fetch(request, server) {
         const incoming = new URL(request.url);
+        const isWsUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+        const logWsHandshakeIncoming = (
+          matchedRoute: string,
+          matchedRealtimeRoute: boolean,
+          extra?: Record<string, unknown>,
+        ) => {
+          if (!isWsUpgrade) return;
+          const sessionId = request.headers.get("session-id") ?? undefined;
+          const detail = {
+            time: localTime(),
+            path: incoming.pathname,
+            hasQuery: incoming.search.length > 0,
+            matchedRealtimeRoute,
+            matchedRoute,
+            sessionId,
+            threadId: request.headers.get("thread-id") ?? undefined,
+            ...extra,
+          };
+          appendProcessLog(processLog, `--${detail.time}-- [diag:overload-retry] ws-handshake-incoming ${JSON.stringify(detail)}`);
+          const diagSink = resolveLogSink(config, paths, processLog);
+          logRealtimeEvent(diagSink, websocketLogFile(logGroupFromPath(incoming.pathname), sessionId), {
+            event: "ws-handshake-incoming",
+            url: incoming.pathname,
+            detail,
+          });
+        };
         // 模型初始化失败也不能改变本地命名空间边界，更不能把子树外 Upgrade 送往上游。
         if (incoming.pathname !== "/healthz" && !isUnderMountPath(incoming.pathname, MOUNT_PATH)) {
+          logWsHandshakeIncoming("outside-mount", false);
           await receiver.reloadPending().catch(() => {});
           return handler(request);
         }
@@ -1641,18 +1814,24 @@ export function startPluginGateway(
           // 普通 default 推理不依赖其它 agent 的目录，不能被它们的启动网络请求阻塞。
           if (incoming.pathname === "/healthz" || incoming.pathname === `${MOUNT_PATH}/models`) await handler.modelsReady();
         } catch {
+          logWsHandshakeIncoming("models-not-ready", false);
           return Response.json({ error: { message: "模型目录尚未就绪；请检查网关日志并运行 models --sync" } }, { status: 503 });
         }
         // /ui 命名空间必须先于一切 WebSocket 分流拦截：带 Upgrade 头的 /ui 请求会被
         // responsesWebSocketTarget 当作可桥接目标转发上游。Web UI 现在运行在独立端口上，
         // 模型端口对 /ui 一律本地 404（见 handleCore），绝不经由任何转发路径。
         if (incoming.pathname === "/ui" || incoming.pathname.startsWith("/ui/")) {
+          logWsHandshakeIncoming("ui", false);
           return handler(request);
         }
-        if (incoming.pathname === "/zai" || incoming.pathname.startsWith("/zai/")) return handler(request);
+        if (incoming.pathname === "/zai" || incoming.pathname.startsWith("/zai/")) {
+          logWsHandshakeIncoming("zai", false);
+          return handler(request);
+        }
         const endpoint = identifyClientEndpoint(incoming.pathname, MOUNT_PATH);
         const hintedModel = modelFromRoutingHint(request);
-        if (endpoint && hintedModel && request.headers.get("upgrade")?.toLowerCase() === "websocket" && registry.match(hintedModel)) {
+        if (endpoint && hintedModel && isWsUpgrade && registry.match(hintedModel)) {
+          logWsHandshakeIncoming("plugin", false, { model: hintedModel });
           return registry.dispatchWebSocket({ request, url: incoming, model: hintedModel, ...endpoint, signal: request.signal,
             upgrade: (pluginSession, options) => server.upgrade(request, { headers: options?.headers,
               data: { url: request.url, headers: {}, queue: [], queuedBytes: 0, pluginSession,
@@ -1662,6 +1841,7 @@ export function startPluginGateway(
         }
         const target = realtimeWebSocketTarget(request, config);
         if (target) {
+          logWsHandshakeIncoming("realtime", true);
           const accessError = realtimeAccessError(request, realtimeProviderMode);
           if (accessError) return accessError;
           const sink = resolveLogSink(config, paths, processLog);
@@ -1680,7 +1860,7 @@ export function startPluginGateway(
               status: 502,
               headers: { "x-agent-proxy": "realtime-upstream-unavailable" },
             });
-          });
+          }, processLog);
         }
         // Responses over WebSocket：按 hint + thread 粘性选上游；拨号失败回 426 降级 HTTPS/SSE。
         let wsTarget: ReturnType<typeof responsesWebSocketTarget>;
@@ -1688,6 +1868,7 @@ export function startPluginGateway(
           wsTarget = responsesWebSocketTarget(request, config, apiKey, threadRoutes, cpaTurns, registry);
         } catch (error) {
           if (!(error instanceof ThreadRoutingError)) throw error;
+          logWsHandshakeIncoming("thread-routing-error", false, { error: error.message });
           if (!(error instanceof ThreadRoutingCapacityError)) {
             logGatewayError(processLog, { requestTime: localTime(), method: request.method,
               url: incoming.pathname, status: 503, message: error.message });
@@ -1695,6 +1876,7 @@ export function startPluginGateway(
           return threadRoutingErrorResponse(error);
         }
         if (wsTarget) {
+          logWsHandshakeIncoming("responses-ws", false, { routeKind: wsTarget.routeKind });
           const threadId = requestThreadId(request);
           const handshakeParent = requestThreadId(request, "x-codex-parent-thread-id");
           const routeThreadId = threadId ?? handshakeParent;
@@ -1723,8 +1905,10 @@ export function startPluginGateway(
             },
             resolveLogSink(config, paths, processLog),
             () => websocketNotSupportedResponse("websocket-upstream-unavailable"),
+            processLog,
           );
         }
+        logWsHandshakeIncoming("http-fallback", false);
         return handler(request);
       },
       websocket: pluginAwareWebSocketHandler,
