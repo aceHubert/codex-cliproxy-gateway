@@ -308,6 +308,15 @@ function buildAgyAdapter(config: AgentConfig, dependencies: AgyDependencies = {}
         const inHostContext = <T>(callback: () => T): T => withHostServices(host, callback);
         const response = await createAgyClientResponse(to, upstream, {
           model, tools: translated.tools, stream, signal: abort.signal,
+          // 未声明工具纠错续轮：以已发送 agent 信封为基底换 requestId 重发；原生搜索
+          // 模式已由 search-loop 拥有续轮语义，两套续轮不叠加。
+          ...(translated.nativeSearchTool ? {} : {
+            undeclaredContinuation: {
+              request: translated.wrapper,
+              infer: (body, inferSignal) => transport.streamInfer(credential, body, inferSignal ?? abort.signal),
+              maxRetries: 1,
+            },
+          }),
           sanitizeError: (error) => inHostContext(() => {
             // 上游流内错误的原始对象只进本机网关日志（截断），供排查；客户端只见预定义分类。
             if (error?.code !== "response_cancelled") {

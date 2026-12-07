@@ -447,7 +447,7 @@ export function remapUndeclaredToolName(name: string, identities: ToolIdentityMa
 }
 
 /** 上游调用了完全无法对应的工具时，注入流内的可见提示；模型下一轮可据此自纠。 */
-function undeclaredToolNotice(name: string): string {
+export function undeclaredToolNotice(name: string): string {
   return `\n[网关] 上游调用了未声明的工具 ${name}，已忽略该调用；请仅使用已声明的工具。\n`;
 }
 

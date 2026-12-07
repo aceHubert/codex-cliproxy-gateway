@@ -17,8 +17,10 @@ import fingerprintData from "./fingerprint-data.json";
  *    无模板的普通长文本均 429）；模板随官方发版换代，快照过期即整体 429。tools
  *    不再要求官方实名（仅客户端工具 + 最小 read 亦过；无 tools 未单测，网关恒带
  *    工具）；官方标题模板不在白名单（官方 CLI 自己的标题生成也 429）。
- *    另有**工具名黑名单对**（2026-10-30 实测，见 OPENCODE_ZEN_BLOCKED_TOOL_NAME_PAIRS）：
- *    特定两名同场声明即整请求 429，配额同文案；破除见 breakOpencodeZenBlockedToolNamePairs。
+ *    另有**工具黑名单门禁**（见 OPENCODE_ZEN_BLOCKED_TOOL_NAME_PAIRS 与
+ *    OPENCODE_ZEN_BLOCKED_TOOL_SIGNATURES）：特定名称对同场、或特定「工具名 +
+ *    参数名」指纹出现时整请求 429，配额同文案；破除见
+ *    breakOpencodeZenBlockedToolNamePairs。
  * 3. **传输层**：仅接受 `stream: true`；非流式一律被拒，适配器对非流式客户端必须
  *    上游强制流式并在网关侧聚合 SSE 为完整 JSON。
  * 4. **端点层**：`https://opencode.ai/inference/openai/v1`（元数据 provider.api 同源）；
@@ -188,6 +190,22 @@ const OPENCODE_ZEN_BLOCKED_TOOL_NAME_PAIRS: ReadonlyArray<readonly [string, stri
   ["spawn_agent", "wait_agent"],
 ];
 
+/**
+ * 上游「工具名 + 参数名」指纹黑名单（2026-11-17 ZCode 3.18.0 实测）：
+ * 精确工具名（大小写不敏感）与特定 snake_case 参数名同在时整请求 429
+ * FreeUsageLimitError（与配额耗尽同文案）：
+ * - `Read` / `read` + `file_path`（OpenCode 官方 `read` 用 `filePath`，不命中）
+ * - `Edit` / `edit` + `old_string` / `new_string`（OpenCode 官方 `edit` 用 `oldString`/`newString`，不命中）
+ * 破除方式：追加 `_z` 后缀（冲突时追加 `_2`、`_3`…），响应侧身份映射还原原名。
+ */
+const OPENCODE_ZEN_BLOCKED_TOOL_SIGNATURES: ReadonlyArray<{
+  readonly nameLower: string;
+  readonly anyProperty: readonly string[];
+}> = [
+  { nameLower: "read", anyProperty: ["file_path"] },
+  { nameLower: "edit", anyProperty: ["old_string", "new_string"] },
+];
+
 /** 在禁用子串中点插 `_` 打断包含关系；重复出现时逐个打断直至干净（有安全上限）。 */
 function breakForbiddenSubstring(name: string, forbidden: string): string {
   let out = name;
@@ -220,6 +238,7 @@ interface ToolNameUnit {
   entryIndex: number;
   declIndex?: number;
   name: string;
+  parameters?: Record<string, unknown>;
 }
 
 function collectToolNameUnits(tools: unknown[]): ToolNameUnit[] {
@@ -229,23 +248,154 @@ function collectToolNameUnits(tools: unknown[]): ToolNameUnit[] {
     if (Array.isArray(tool.functionDeclarations)) {
       (tool.functionDeclarations as unknown[]).forEach((declaration, declIndex) => {
         if (isPlainObject(declaration) && typeof declaration.name === "string" && declaration.name) {
-          units.push({ entryIndex, declIndex, name: declaration.name });
+          units.push({
+            entryIndex,
+            declIndex,
+            name: declaration.name,
+            parameters: isPlainObject(declaration.parameters) ? declaration.parameters : undefined,
+          });
         }
       });
       return;
     }
     const viaFunction = toolName(tool as ToolLike);
     const name = viaFunction ?? (typeof tool.name === "string" && tool.name ? tool.name : undefined);
-    if (name) units.push({ entryIndex, name });
+    if (!name) return;
+    const fn = isPlainObject(tool.function) ? tool.function : undefined;
+    const parameters = fn && isPlainObject(fn.parameters)
+      ? fn.parameters
+      : isPlainObject(tool.parameters)
+        ? tool.parameters
+        : isPlainObject(tool.input_schema)
+          ? tool.input_schema
+          : undefined;
+    units.push({ entryIndex, name, parameters });
   });
   return units;
 }
 
+function matchesBlockedToolSignature(unit: ToolNameUnit): boolean {
+  const props = isPlainObject(unit.parameters?.properties) ? unit.parameters.properties : undefined;
+  if (!props) return false;
+  const lower = unit.name.toLowerCase();
+  return OPENCODE_ZEN_BLOCKED_TOOL_SIGNATURES.some(
+    (signature) => signature.nameLower === lower && signature.anyProperty.some((prop) => Object.hasOwn(props, prop)),
+  );
+}
+
+function nextAvailableToolName(baseCandidate: string, lowerNames: Set<string>): string {
+  let candidate = baseCandidate;
+  let attempt = 2;
+  while (lowerNames.has(candidate.toLowerCase())) {
+    candidate = `${baseCandidate}_${attempt}`;
+    attempt += 1;
+  }
+  return candidate;
+}
+
+function applyToolRename(rewritten: unknown[], unit: ToolNameUnit, candidateName: string): boolean {
+  const original = rewritten[unit.entryIndex];
+  if (unit.declIndex === undefined) {
+    rewritten[unit.entryIndex] = renameUpstreamTool(original as Record<string, unknown>, candidateName);
+    return true;
+  }
+  if (isPlainObject(original) && Array.isArray(original.functionDeclarations)) {
+    rewritten[unit.entryIndex] = {
+      ...original,
+      functionDeclarations: (original.functionDeclarations as unknown[]).map((declaration, index) =>
+        index === unit.declIndex && isPlainObject(declaration)
+          ? { ...declaration, name: candidateName }
+          : declaration),
+    };
+    return true;
+  }
+  return false;
+}
+
+/** 改名发生时同步替换历史消息中的原工具调用名，保持声明与调用历史一致。 */
+function rewriteHistoryToolCallNames(
+  body: Record<string, unknown>,
+  originalToUpstream: Map<string, string>,
+): Record<string, unknown> {
+  let nextBody = body;
+  if (Array.isArray(body.messages)) {
+    let messagesChanged = false;
+    const messages = body.messages.map((message) => {
+      if (!isPlainObject(message)) return message;
+      let nextMessage = message;
+      if (Array.isArray(message.tool_calls)) {
+        let callsChanged = false;
+        const toolCalls = message.tool_calls.map((call) => {
+          if (!isPlainObject(call) || !isPlainObject(call.function) || typeof call.function.name !== "string") return call;
+          const mapped = originalToUpstream.get(call.function.name);
+          if (!mapped) return call;
+          callsChanged = true;
+          return { ...call, function: { ...call.function, name: mapped } };
+        });
+        if (callsChanged) {
+          messagesChanged = true;
+          nextMessage = { ...nextMessage, tool_calls: toolCalls };
+        }
+      }
+      if (Array.isArray(message.content)) {
+        let contentChanged = false;
+        const content = message.content.map((block) => {
+          if (!isPlainObject(block) || block.type !== "tool_use" || typeof block.name !== "string") return block;
+          const mapped = originalToUpstream.get(block.name);
+          if (!mapped) return block;
+          contentChanged = true;
+          return { ...block, name: mapped };
+        });
+        if (contentChanged) {
+          messagesChanged = true;
+          nextMessage = { ...nextMessage, content };
+        }
+      }
+      return nextMessage;
+    });
+    if (messagesChanged) nextBody = { ...nextBody, messages };
+  }
+  if (Array.isArray(body.input)) {
+    let inputChanged = false;
+    const input = body.input.map((item) => {
+      if (!isPlainObject(item) || item.type !== "function_call" || typeof item.name !== "string") return item;
+      const mapped = originalToUpstream.get(item.name);
+      if (!mapped) return item;
+      inputChanged = true;
+      return { ...item, name: mapped };
+    });
+    if (inputChanged) nextBody = { ...nextBody, input };
+  }
+  if (Array.isArray(body.contents)) {
+    let contentsChanged = false;
+    const contents = body.contents.map((entry) => {
+      if (!isPlainObject(entry) || !Array.isArray(entry.parts)) return entry;
+      let partsChanged = false;
+      const parts = entry.parts.map((part) => {
+        if (!isPlainObject(part) || !isPlainObject(part.functionCall) || typeof part.functionCall.name !== "string") return part;
+        const mapped = originalToUpstream.get(part.functionCall.name);
+        if (!mapped) return part;
+        partsChanged = true;
+        return { ...part, functionCall: { ...part.functionCall, name: mapped } };
+      });
+      if (!partsChanged) return entry;
+      contentsChanged = true;
+      return { ...entry, parts };
+    });
+    if (contentsChanged) nextBody = { ...nextBody, contents };
+  }
+  return nextBody;
+}
+
 /**
- * 破除工具名黑名单对：命中对内第二名按禁用子串确定性打断（`GetWorkflowRun` →
- * `GetWork_flowRun`；打断后仍与在场名冲突时再追加 `_2`、`_3`…），其余字段原样
- * 保留。未命中任何对时原 body 引用直返。顶层声明（chat 包裹 / Responses 扁平）
- * 与 gemini functionDeclarations 内层声明均处理；黑名单对均为 function 工具。
+ * 破除工具黑名单门禁：
+ * 1) 工具名黑名单对：命中对内第二名按禁用子串确定性打断（`GetWorkflowRun` →
+ *    `GetWork_flowRun`）；
+ * 2) 工具名+参数名指纹：精确命中（如 `Read`+`file_path`、`Edit`+`old_string`/`new_string`）
+ *    追加 `_z` 后缀（`Read` → `Read_z`、`Edit` → `Edit_z`），不触及官方 `read`/`edit`。
+ * 冲突时再追加 `_2`、`_3`…，并同步更新历史消息中的对应工具调用名；未命中时原 body
+ * 引用直返。顶层声明（chat 包裹 / Responses 扁平 / Anthropic input_schema）与
+ * gemini functionDeclarations 内层声明均处理。
  */
 export function breakOpencodeZenBlockedToolNamePairs(body: Record<string, unknown>): OpencodeZenToolPairBreak {
   if (!Array.isArray(body.tools)) return { body, renames: new Map() };
@@ -253,38 +403,38 @@ export function breakOpencodeZenBlockedToolNamePairs(body: Record<string, unknow
   const units = collectToolNameUnits(tools);
   const lowerNames = new Set(units.map((unit) => unit.name.toLowerCase()));
   const renames = new Map<string, string>();
+  const renamedUnits = new Set<ToolNameUnit>();
   const rewritten = [...tools];
   for (const [first, second] of OPENCODE_ZEN_BLOCKED_TOOL_NAME_PAIRS) {
     const hasFirst = units.some((unit) => unit.name.toLowerCase().includes(first));
     const secondUnits = units.filter((unit) => unit.name.toLowerCase().includes(second));
     if (!hasFirst || secondUnits.length === 0) continue;
     for (const unit of secondUnits) {
-      let candidateName = breakForbiddenSubstring(unit.name, second);
-      let attempt = 2;
-      while (lowerNames.has(candidateName.toLowerCase())) {
-        candidateName = `${breakForbiddenSubstring(unit.name, second)}_${attempt}`;
-        attempt += 1;
-      }
-      const original = rewritten[unit.entryIndex];
-      if (unit.declIndex === undefined) {
-        rewritten[unit.entryIndex] = renameUpstreamTool(original as Record<string, unknown>, candidateName);
-      } else if (isPlainObject(original) && Array.isArray(original.functionDeclarations)) {
-        rewritten[unit.entryIndex] = {
-          ...original,
-          functionDeclarations: (original.functionDeclarations as unknown[]).map((declaration, index) =>
-            index === unit.declIndex && isPlainObject(declaration)
-              ? { ...declaration, name: candidateName }
-              : declaration),
-        };
-      } else {
-        continue;
-      }
+      if (renamedUnits.has(unit)) continue;
+      const candidateName = nextAvailableToolName(breakForbiddenSubstring(unit.name, second), lowerNames);
+      if (!applyToolRename(rewritten, unit, candidateName)) continue;
+      renamedUnits.add(unit);
       lowerNames.add(candidateName.toLowerCase());
       renames.set(candidateName, unit.name);
     }
   }
+  for (const unit of units) {
+    if (renamedUnits.has(unit) || !matchesBlockedToolSignature(unit)) continue;
+    const candidateName = nextAvailableToolName(`${unit.name}_z`, lowerNames);
+    if (!applyToolRename(rewritten, unit, candidateName)) continue;
+    renamedUnits.add(unit);
+    lowerNames.add(candidateName.toLowerCase());
+    renames.set(candidateName, unit.name);
+  }
   if (renames.size === 0) return { body, renames };
-  return { body: { ...body, tools: rewritten }, renames };
+  const originalToUpstream = new Map<string, string>();
+  for (const [upstreamName, originalName] of renames) {
+    if (!originalToUpstream.has(originalName)) originalToUpstream.set(originalName, upstreamName);
+  }
+  return {
+    body: rewriteHistoryToolCallNames({ ...body, tools: rewritten }, originalToUpstream),
+    renames,
+  };
 }
 
 /**

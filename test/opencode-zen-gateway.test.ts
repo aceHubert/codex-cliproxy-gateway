@@ -1421,3 +1421,44 @@ test("工具名黑名单对破除：anthropic 入口同场 CreateWorkflow+GetWor
     chunkFrame({}, "tool_calls"),
   ]));
 });
+
+test("工具特征黑名单破除：anthropic 入口 ZCode 风格 Read(file_path)/Edit(old_string) 改名过闸并还原响应", TIMEOUT, async () => {
+  await fixture(async (fixture) => {
+    const handler = fixture.create();
+    await (await handler(new Request("http://127.0.0.1:8327/v1/models"))).text();
+    const response = await handler(new Request("http://127.0.0.1:8327/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: MODEL, max_tokens: 64, stream: true,
+        system: "SENTINEL 系统提示词",
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        tools: [
+          { name: "Read", description: "read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } },
+          { name: "Edit", description: "edit", input_schema: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } } } },
+        ],
+      }),
+    }));
+    const text = await response.text();
+    assert.equal(response.status, 200, `anthropic 入口转发失败：${text.slice(0, 200)}`);
+    const up = fixture.upstream as NonNullable<Fixture["upstream"]>;
+    const names = (up.body.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name);
+    assert.ok(names.includes("Read_z"), "Read(file_path) 应改名为 Read_z");
+    assert.ok(names.includes("Edit_z"), "Edit(old_string/new_string) 应改名为 Edit_z");
+    assert.ok(!names.includes("Read"), "原 Read 不得出现在上游 tools");
+    assert.ok(!names.includes("Edit"), "原 Edit 不得出现在上游 tools");
+    assert.ok(names.includes("read"), "官方 read 保险合并不受影响");
+    assert.ok(text.includes("\"name\":\"Read\""), `响应应还原 Read：${text.slice(0, 400)}`);
+    assert.ok(text.includes("\"name\":\"Edit\""), `响应应还原 Edit：${text.slice(0, 400)}`);
+    assert.ok(!text.includes("Read_z") && !text.includes("Edit_z"), "改名不得泄漏给客户端");
+  }, () => sse([
+    chunkFrame({
+      role: "assistant",
+      tool_calls: [
+        { index: 0, id: "call_1", type: "function", function: { name: "Read_z", arguments: '{"file_path":"/tmp/a"}' } },
+        { index: 1, id: "call_2", type: "function", function: { name: "Edit_z", arguments: '{"old_string":"a","new_string":"b"}' } },
+      ],
+    }),
+    chunkFrame({}, "tool_calls"),
+  ]));
+});

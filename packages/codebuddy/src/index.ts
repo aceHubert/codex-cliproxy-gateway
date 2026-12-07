@@ -359,6 +359,22 @@ function buildCodebuddyAdapter(config: AgentConfig, dependencies: CodebuddyDepen
         const stream = !mapResult && input.stream === true;
         const response = await createCodebuddyResponse(to, upstream, {
           model: String(input.model), tools: translated.tools, stream, signal: abort.signal,
+          // 未声明工具纠错续轮：以已发送体为基底重发；凭据与身份头按当前请求同源重建。
+          continuation: {
+            body: translated.body,
+            reinvoke: async (retryBody, retrySignal) => {
+              const credential = await selectCredential();
+              const retryHeaders = buildCodebuddyChatHeaders(credential, contexts.resolve(request, credential));
+              const retry = await fetchUpstream(`${credential.endpoint}/v2/chat/completions`, {
+                method: "POST", headers: retryHeaders, body: JSON.stringify(retryBody), redirect: "manual", signal: retrySignal,
+              });
+              if (!retry.ok || !retry.body) {
+                await retry.body?.cancel().catch(() => undefined);
+                throw new Error(`CodeBuddy 纠错续轮上游请求失败（HTTP ${retry.status}）`);
+              }
+              return retry;
+            },
+          },
           sanitizeError: (error) => {
             cancelled = error.code === "response_cancelled" && error.upstream_error === undefined;
             return {
@@ -432,8 +448,8 @@ export function createCodebuddyPlugin(host: HostServices<AgentConfig>, dependenc
         return adapter.forward(context.request, input as Record<string, unknown>, context.to);
       },
       getCatalog: () => adapter.catalog().then(dedupeCodebuddyCatalog),
-      refreshCatalog: () => adapter.refreshCatalog(),
-      reloadCatalog: () => adapter.reloadCatalog(),
+      refreshCatalog: () => adapter.refreshCatalog().then(dedupeCodebuddyCatalog),
+      reloadCatalog: () => adapter.reloadCatalog().then(dedupeCodebuddyCatalog),
       ready: async () => {},
       close: () => adapter.close(),
     } satisfies GatewayPlugin, host);

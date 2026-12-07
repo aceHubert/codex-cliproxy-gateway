@@ -41,6 +41,7 @@ export {
   createGeminiClientOutput,
   createResponsesClientOutput,
   remapUndeclaredToolName,
+  undeclaredToolNotice,
 } from "./output.ts";
 export type {
   ClientOutputOptions,
@@ -48,6 +49,9 @@ export type {
   CreateClientResponseOptions,
   ResponsesShellOptions,
 } from "./output.ts";
+
+export { createUndeclaredToolContinuationEvents, undeclaredToolFeedback } from "./continuation.ts";
+export type { UndeclaredToolContinuationOptions } from "./continuation.ts";
 
 export { clientErrorResponse } from "./errors.ts";
 export type { ClientErrorOptions } from "./errors.ts";

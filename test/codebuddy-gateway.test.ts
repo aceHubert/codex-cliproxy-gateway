@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test as testOutsideHostScope } from "node:test";
-import { createCodebuddyAdapter, validateCodebuddyConfig } from "@agent-proxy/codebuddy";
+import { createCodebuddyAdapter, createCodebuddyPlugin, validateCodebuddyConfig } from "@agent-proxy/codebuddy";
 import { createCodebuddyCatalogStore } from "@agent-proxy/codebuddy/catalog";
 import { CodebuddyCredentialError, type CodebuddyCredential } from "@agent-proxy/codebuddy/credentials";
 import fingerprintData from "@agent-proxy/codebuddy/fingerprint-data.json";
@@ -90,6 +90,53 @@ test("CodeBuddy manual 显式刷新无缓存失败会报错", { timeout: 60_000 
     await assert.rejects(adapter.refreshCatalog(), /没有可用的本地缓存/);
   } finally {
     adapter.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("CodeBuddy plugin 三个目录出口统一去重，refresh/reload 保留各自生命周期语义", { timeout: 60_000 }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-plugin-dedupe-"));
+  const config: GatewayConfig = {
+    zcode: false, qoder: false, agy: false, opencodeZen: false,
+    host: "127.0.0.1", port: 8320, mountPath: "/v1", prefix: "cliproxy/", codebuddy: true, upstreamOnly: true,
+    officialBaseUrl: "https://official.invalid/v1", upstreamBaseUrl: "https://cpa.invalid/v1", catalogPath: path.join(directory, "catalog.json"),
+  };
+  let fetched = 0;
+  const host = createGatewayHostServices(config, undefined, gatewayFixturePaths(directory));
+  const plugin = createCodebuddyPlugin(host, {
+    cacheDirectory: directory,
+    catalogMode: "manual",
+    refreshCatalogOnStart: false,
+    credentialCache: {
+      forProduct: async (product, region) => {
+        if (region !== "intl") throw new CodebuddyCredentialError("没有可用的国内 CodeBuddy/WorkBuddy 登录凭据");
+        return { ...credential(), profile: product === "work" ? "intl-work" : "intl-cli" };
+      },
+      refresh: () => {},
+      close: () => {},
+    },
+    fetch: async (url) => {
+      if (!url.endsWith("/v3/config")) return chatUpstream();
+      fetched++;
+      const payload = configData();
+      payload.data.models = [
+        { id: "hy4flash-free", name: "Hy4 flash", supportsToolCall: true, supportsImages: false, credits: "x0 credits" },
+        { id: "hy4flash", name: "Hy4 flash", supportsToolCall: true, supportsImages: false, credits: "x0.03 credits" },
+      ];
+      payload.data.agents = [{ name: "cli", models: ["hy4flash-free", "hy4flash"] }];
+      return Response.json(payload);
+    },
+  });
+  try {
+    const expected = ["codebuddy-intl/hy4flash-free", "codebuddy-intl/hy4flash"];
+    assert.deepEqual((await plugin.refreshCatalog()).models.map((model) => model.slug), expected);
+    assert.equal(fetched, 2, "cli/work 两族各显式刷新一次上游");
+    assert.deepEqual((await plugin.getCatalog()).models.map((model) => model.slug), expected);
+    assert.equal(fetched, 2, "getCatalog 只读取当前缓存");
+    assert.deepEqual((await plugin.reloadCatalog()).models.map((model) => model.slug), expected);
+    assert.equal(fetched, 2, "reloadCatalog 不请求网络");
+  } finally {
+    await plugin.close();
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -828,7 +875,7 @@ test("upstream-only 模式下 CodeBuddy 消费静态目录并拦截插件请求"
     await handler.modelsReady();
     const published = JSON.parse(fs.readFileSync(path.join(directory, "codex-catalog.json"), "utf8")) as Json;
     assert.deepEqual(published.models.map((model: Json) => model.slug),
-      ["test-cpa", "codebuddy-intl/gpt-5.6-luna", "workbuddy-intl/gpt-5.6-luna"]);
+      ["test-cpa", "codebuddy-intl/gpt-5.6-luna"]);
     const response = await handler(request("codebuddy-intl/gpt-5.6-luna", { stream: false }));
     assert.equal(response.status, 200);
     assert.equal(fetched, 2, "两个产品各刷新一次，启动与目录查询复用同一轮刷新");
@@ -1189,4 +1236,72 @@ test("目录条目不再注入官方 CLI 主提示词，cli/work 共用 Codex �
         CODEBUDDY_AGENT_SYSTEM_PROMPT, `work 目录条目模板保持基底：${entry.slug}`);
     }
   });
+});
+
+test("CodeBuddy 整轮只调用未声明工具时，纠错续轮同轮改用已声明工具", { timeout: 60_000 }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-continuation-"));
+  const adapterConfig: GatewayConfig = {
+    zcode: false, qoder: false, agy: false, opencodeZen: false,
+    host: "127.0.0.1", port: 8320, mountPath: "/v1", prefix: "cliproxy/", codebuddy: true, upstreamOnly: true,
+    officialBaseUrl: "https://official.invalid/v1", upstreamBaseUrl: "https://cpa.invalid/v1", catalogPath: path.join(directory, "catalog.json"),
+  };
+  const inferBodies: Json[] = [];
+  let inferCount = 0;
+  const sseTurn = (frames: Json[]): Response => new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n", {
+    headers: { "content-type": "text/event-stream" },
+  });
+  const adapter = withFixtureAdapterHost(adapterConfig, gatewayFixturePaths(directory), () => createCodebuddyAdapter(adapterConfig, {
+    cacheDirectory: directory,
+    credentialCache: { forProduct: internationalCredential, refresh: () => {}, close: () => {} },
+    fetch: async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/v3/config")) return Response.json(configData());
+      if (target.endsWith("/v2/chat/completions")) {
+        inferBodies.push(JSON.parse(String(init?.body)));
+        inferCount += 1;
+        if (inferCount === 1) {
+          return sseTurn([
+            { id: "cb", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { role: "assistant", content: "我查一下。" }, finish_reason: null }] },
+            { id: "cb", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_bad", function: { name: "tool_functions___exec_command", arguments: '{"q":1}' } }] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
+          ]);
+        }
+        return sseTurn([
+          { id: "cb", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+          { id: "cb", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_ok", function: { name: "edit", arguments: '{"path":"a.txt"}' } }] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
+        ]);
+      }
+      throw new Error(`未模拟的 CodeBuddy 上游调用：${target}`);
+    },
+  }));
+  try {
+    await adapter.catalog();
+    const response = await adapter.forward(request("codebuddy-intl/gpt-5.6-luna", {
+      stream: true,
+      input: [{ type: "message", role: "user", content: "查一下" }],
+      tools: [{ type: "function", name: "edit", parameters: { type: "object", properties: { path: { type: "string" } } } }],
+    }), {
+      model: "codebuddy-intl/gpt-5.6-luna",
+      stream: true,
+      input: [{ type: "message", role: "user", content: "查一下" }],
+      tools: [{ type: "function", name: "edit", parameters: { type: "object", properties: { path: { type: "string" } } } }],
+    } as unknown as Json);
+    assert.equal(response.status, 200);
+    const text = await response.text();
+
+    assert.equal(inferBodies.length, 2, "首轮 + 一次纠错续轮");
+    const retryMessages = inferBodies[1]!.messages as Json[];
+    const assistant = retryMessages.find((message) => Array.isArray(message.tool_calls) && message.tool_calls[0]?.function?.name === "tool_functions___exec_command");
+    assert.ok(assistant, "续轮体必须回填被吞调用");
+    const tool = retryMessages.find((message) => message.role === "tool");
+    assert.ok(tool, "续轮体必须包含纠错工具结果");
+    assert.equal(tool.tool_call_id, "call_bad");
+    assert.match(String(tool.content), /可用工具：edit/);
+
+    assert.ok(text.includes("\"name\":\"edit\""), "续轮后的合法调用必须外发");
+    assert.ok(text.includes("response.completed"), "回合必须正常终结");
+    assert.ok(!text.includes("未声明的工具"), "续轮成功不外泄公告");
+  } finally {
+    adapter.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

@@ -202,7 +202,7 @@ test("agy Responses 保留有效内容，唯一映射的工具保留命名空间
     assert.doesNotMatch(JSON.stringify(parsed ?? final), /discarded-/);
     const output = final.output as Json[];
     assert.deepEqual(output.map((item) => item.type), ["message", "function_call", "reasoning", "custom_tool_call", "reasoning", "function_call"]);
-    assert.match(String((output[0]!.content as Json[])[0]!.text), /已有内容[\s\S]*未声明工具[\s\S]*后续内容/);
+    assert.match(String((output[0]!.content as Json[])[0]!.text), /已有内容[\s\S]*未声明的工具[\s\S]*后续内容/);
     assert.equal(output[1]!.name, "shell");
     assert.equal(output[2]!.encrypted_content, "agn1:keep-detached");
     assert.equal(output[3]!.name, "apply_patch");
@@ -253,11 +253,11 @@ test("agy Responses 歧义工具被忽略，精确匹配优先于骨架匹配", 
   const final = await response.json() as Json;
   const output = final.output as Json[];
   assert.deepEqual(output.map((item) => item.type), ["message", "function_call"]);
-  assert.match(String((output[0]!.content as Json[])[0]!.text), /未声明工具/);
+  assert.match(String((output[0]!.content as Json[])[0]!.text), /未声明的工具/);
   assert.equal(output[1]!.name, "lookup_b");
 });
 
-test("agy Responses 的未声明工具容错不吞掉无效调用、上游错误或截断", TIMEOUT, async () => {
+test("agy Responses 的未声明的工具容错不吞掉无效调用、上游错误或截断", TIMEOUT, async () => {
   const options = { model: "agy/gemini-3.8-flash", tools: TOOLS, stream: true };
   const unknown = { response: { candidates: [{ content: { parts: [{ functionCall: { name: "unknown", args: {} } }] } }] } };
   for (const functionCall of [
@@ -289,7 +289,7 @@ test("agy Responses 的未声明工具容错不吞掉无效调用、上游错误
   assert.deepEqual(incomplete.incomplete_details, { reason: "max_output_tokens" });
 });
 
-test("agy Responses 发出未声明工具提示后仍能取消响应", TIMEOUT, async () => {
+test("agy Responses 发出未声明的工具提示后仍能取消响应", TIMEOUT, async () => {
   const controller = new AbortController();
   let aborts = 0;
   let terminal: Json | undefined;
@@ -306,7 +306,7 @@ test("agy Responses 发出未声明工具提示后仍能取消响应", TIMEOUT, 
     while (true) {
       const chunk = await reader.read();
       assert.equal(chunk.done, false);
-      if (decoder.decode(chunk.value).includes("未声明工具")) break;
+      if (decoder.decode(chunk.value).includes("未声明的工具")) break;
     }
     controller.abort();
     assert.equal((await reader.read()).done, true);
@@ -315,5 +315,87 @@ test("agy Responses 发出未声明工具提示后仍能取消响应", TIMEOUT, 
     assert.equal(aborts, 1);
   } finally {
     await reader.cancel();
+  }
+});
+
+function callFrame(name: string, args: Json, finish?: string, thoughtSignature?: string): Record<string, unknown> {
+  const part: Json = { functionCall: { name, args } };
+  if (thoughtSignature) part.thoughtSignature = thoughtSignature;
+  return {
+    response: {
+      candidates: [finish
+        ? { content: { role: "model", parts: [part] }, finishReason: finish }
+        : { content: { role: "model", parts: [part] } }],
+    },
+  };
+}
+
+test("agy 整轮只调用未声明工具时，纠错续轮同轮改用已声明工具", TIMEOUT, async () => {
+  const requests: Json[] = [];
+  let inferCount = 0;
+  const response = await createAgyResponse(sse([
+    textFrame("我查一下。"),
+    callFrame("tool_functions___exec_command", { q: 1 }, "STOP", "sig-bad"),
+  ]), {
+    model: "agy/gemini-3.8-flash", tools: TOOLS, stream: true,
+    undeclaredContinuation: {
+      request: { requestId: "req/turn-1", sessionId: "session-1", request: { contents: [{ role: "user", parts: [{ text: "查一下" }] }], toolConfig: { functionCallingConfig: { mode: "ANY" } } } },
+      infer: async (body) => {
+        requests.push(body);
+        inferCount += 1;
+        return sse([
+          callFrame("shell", { command: "ls" }, "STOP"),
+        ]);
+      },
+    },
+  });
+  const parsed = await events(response);
+  assert.equal(inferCount, 1);
+
+  // 续轮信封：回放被吞调用（含原 thoughtSignature）+ 纠错 functionResponse，
+  // 换 requestId 保留 sessionId，toolConfig ANY 翻 AUTO。
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.sessionId, "session-1");
+  assert.notEqual(requests[0]!.requestId, "req/turn-1");
+  const contents = (requests[0]!.request as Json).contents as Json[];
+  assert.equal(contents.length, 3);
+  assert.deepEqual(contents[1], { role: "model", parts: [{ functionCall: { name: "tool_functions___exec_command", args: { q: 1 } }, thoughtSignature: "sig-bad" }] });
+  const responseParts = (contents[2] as Json).parts as Json[];
+  assert.equal((responseParts[0]!.functionResponse as Json).name, "tool_functions___exec_command");
+  assert.match(String(((responseParts[0]!.functionResponse as Json).response as Json).output), /可用工具：shell、apply_patch/);
+  assert.deepEqual(((requests[0]!.request as Json).toolConfig as Json).functionCallingConfig, { mode: "AUTO" });
+
+  // 客户端收到合法调用 shell，公告不外泄，回合 completed。
+  const final = finalResponse(parsed);
+  assert.equal(final.status, "completed");
+  const call = (final.output as Json[]).find((item) => item.type === "function_call");
+  assert.ok(call, "续轮后的合法调用必须外发");
+  assert.equal(call.name, "shell");
+  assert.ok(!JSON.stringify(final.output).includes("未声明的工具"), "续轮成功不外泄公告");
+});
+
+test("agy 纠错续轮预算耗尽回退公告，混合轮不续轮", TIMEOUT, async () => {
+  for (const mixed of [false, true]) {
+    let inferCount = 0;
+    const finishTag = "STOP";
+    const response = await createAgyResponse(sse([
+      callFrame("tool_functions___exec_command", { q: 1 }),
+      ...(mixed ? [callFrame("shell", { command: "ls" }, finishTag)] : [textFrame("", finishTag)]),
+    ]), {
+      model: "agy/gemini-3.8-flash", tools: TOOLS, stream: true,
+      undeclaredContinuation: {
+        request: { requestId: "req/a", request: { contents: [] } },
+        infer: async () => { inferCount++; return sse([textFrame("不应到达", "STOP")]); },
+        maxRetries: mixed ? 1 : 0,
+      },
+    });
+    const parsed = await events(response);
+    assert.equal(inferCount, 0, mixed ? "混合轮不发起纠错续轮" : "预算耗尽不发起纠错续轮");
+    const final = finalResponse(parsed);
+    assert.equal(final.status, "completed");
+    assert.ok(JSON.stringify(final.output).includes("未声明的工具 tool_functions___exec_command"), "回退公告必须保留");
+    if (mixed) {
+      assert.ok((final.output as Json[]).some((item) => item.type === "function_call" && item.name === "shell"), "混合轮的合法调用正常外发");
+    }
   }
 });

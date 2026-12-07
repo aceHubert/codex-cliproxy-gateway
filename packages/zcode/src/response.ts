@@ -1,4 +1,4 @@
-import { createClientResponse, remapUndeclaredToolName } from "@agent-proxy/llm-bridge";
+import { createClientResponse, remapUndeclaredToolName, undeclaredToolFeedback, undeclaredToolNotice } from "@agent-proxy/llm-bridge";
 import { gatewayToolCallNarration, gatewayToolResultNarration, type ZcodeGatewayCall } from "./vision.ts";
 import { encodeZcodeThinking, isZcodeRecord, type ZcodeToolMap } from "./wire.ts";
 import type { ClientProtocol } from "@agent-proxy/plugin-api";
@@ -13,6 +13,21 @@ export interface ZcodeGatewayToolsHook {
   maxContinuations: number;
 }
 
+/** 被吞的未声明调用：按上游 tool_use id 与纠错 tool_result 配对续腿。 */
+export interface ZcodeUndeclaredCall {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** 未声明工具纠错续腿钩子：整腿只产出无法映射的调用时，以纠错 tool_result 续跑上游。 */
+export interface ZcodeUndeclaredContinuationHook {
+  /** 把被吞调用以纠错 tool_result 回填并续腿；失败抛错（整条响应转 failed）。 */
+  nextUpstream: (calls: Array<{ call: ZcodeUndeclaredCall; result: string }>) => Promise<Response>;
+  /** 纠错续腿上限（防循环）。 */
+  maxRetries: number;
+}
+
 export interface ZcodeResponseOptions {
   model: string;
   tools: ZcodeToolMap;
@@ -24,6 +39,8 @@ export interface ZcodeResponseOptions {
   sanitizeError?: (error: Record<string, unknown>) => Record<string, unknown>;
   /** 声明了网关代执行工具时必须提供；否则吸收到相关调用会让响应失败。 */
   gatewayTools?: ZcodeGatewayToolsHook;
+  /** 未声明工具纠错续腿；缺省保持静默忽略的旧行为。 */
+  undeclaredTools?: ZcodeUndeclaredContinuationHook;
 }
 
 type Json = Record<string, unknown>;
@@ -38,6 +55,8 @@ interface Block {
   stopped: boolean;
   /** 网关代执行块：吸收调用，不产出客户端事件与输出条目。 */
   gateway?: boolean;
+  /** 未声明调用块：与网关块同款吸收机制，message_stop 时按纠错候选裁决。 */
+  undeclared?: true;
 }
 /** 上游服务端搜索块折叠为单个 web_search_call 条目期间的状态。 */
 interface ServerToolEntry {
@@ -220,6 +239,11 @@ export async function createZcodeResponse(upstream: Response, options: ZcodeResp
   let cleaned = false;
   /** 本腿被吸收的网关工具调用（message_stop 时整批执行并续跑）。 */
   let pendingGateway: ZcodeGatewayCall[] = [];
+  /** 本腿被吞的未声明调用（message_stop 时裁决续腿或公告降级）。 */
+  let pendingUndeclared: ZcodeUndeclaredCall[] = [];
+  let undeclaredRetries = 0;
+  /** 本腿是否已产出客户端可见的工具调用条目；全部被吞才允许纠错续腿。 */
+  let legEmittedClientCall = false;
   /** 已流出 Input 旁白卡片的吸收调用；未续跑时需补 Output 卡片，避免 "Executing on server..." 悬挂。 */
   let narratedGateway: ZcodeGatewayCall[] = [];
   let continuations = 0;
@@ -285,6 +309,7 @@ export async function createZcodeResponse(upstream: Response, options: ZcodeResp
     stopped = false;
     stopReason = undefined;
     blocks.clear();
+    legEmittedClientCall = false;
     serverTools.length = 0;
     serverToolByIndex.clear();
     serverToolByUpstreamId.clear();
@@ -462,7 +487,12 @@ export async function createZcodeResponse(upstream: Response, options: ZcodeResp
           if (remapped !== undefined) mapped = options.tools.get(remapped);
         }
         if (!mapped) {
-          ignoredBlocks.add(index!);
+          // 无法映射的调用：有纠错续腿钩子时吸收为候选，否则保持旧的静默忽略语义。
+          if (options.undeclaredTools) {
+            blocks.set(index!, { source, item: { type: "function_call" }, outputIndex: -1, text: "", signature: "", arguments: "", hasArgumentDelta: false, stopped: false, gateway: true, undeclared: true });
+          } else {
+            ignoredBlocks.add(index!);
+          }
           return result;
         }
         if (mapped.gateway) {
@@ -474,6 +504,7 @@ export async function createZcodeResponse(upstream: Response, options: ZcodeResp
           });
           return result;
         }
+        legEmittedClientCall = true;
         item = { id: itemId, type: mapped.custom ? "custom_tool_call" : "function_call", call_id: requiredString(call.id, "tool call id"), name: mapped.name, ...(mapped.namespace === undefined ? {} : { namespace: mapped.namespace }), status: "in_progress", ...(mapped.custom ? { input: "" } : { arguments: "" }) };
       } else {
         // 未知块类型不再中断整条流：忽略其后续 delta/stop，由快照保证事件序号连续。
@@ -568,6 +599,10 @@ export async function createZcodeResponse(upstream: Response, options: ZcodeResp
           name: requiredString(block.source.name, "gateway tool name"),
           input: parsed,
         };
+        if (block.undeclared) {
+          pendingUndeclared.push(call);
+          return result;
+        }
         pendingGateway.push(call);
         // Input 旁白卡片在本帧同步流出：执行等待期间客户端就能看到 "Executing on server..."。
         // 达到续跑上限的调用不会执行，也就不旁白，保持静默丢弃的原语义。
@@ -620,12 +655,29 @@ export async function createZcodeResponse(upstream: Response, options: ZcodeResp
         startLeg(next);
         return result;
       }
-      // 未续跑（无待执行调用或达到上限）：丢弃残余的吸收调用，按本腿结果正常收尾。
+      // 未声明调用纠错续腿：仅当本腿没有任何客户端可见调用时发起（混合腿保持忽略语义）。
+      if (
+        pendingUndeclared.length > 0 && pendingGateway.length === 0 && !legEmittedClientCall
+        && options.undeclaredTools && undeclaredRetries < options.undeclaredTools.maxRetries
+      ) {
+        undeclaredRetries++;
+        const corrective = pendingUndeclared.map((call) => ({ call, result: undeclaredToolFeedback(pendingUndeclared, [...options.tools.keys()]) }));
+        pendingUndeclared = [];
+        const next = await options.undeclaredTools.nextUpstream(corrective);
+        if (!next.ok || !next.body) throw new Error(`ZCode 纠错续跑上游返回 HTTP ${next.status}`);
+        void reader?.cancel().catch(() => undefined);
+        startLeg(next);
+        return result;
+      }
+      // 未续跑（无待执行调用或达到上限）：丢弃残余的吸收调用，按本腿结果正常收尾；
+      // 未声明调用按桥接统一公告降级（与其余插件口径一致）。
       for (const call of narratedGateway) {
         synthesizeMessage(gatewayToolResultNarration(call.name, `${call.name} 调用未执行：本次响应未发起网关续跑。`), result);
       }
+      for (const call of pendingUndeclared) synthesizeMessage(undeclaredToolNotice(call.name), result);
       narratedGateway = [];
       pendingGateway = [];
+      pendingUndeclared = [];
       const terminal = finish(stopReason === "max_tokens" ? "incomplete" : "completed");
       if (terminal) result.push(terminal);
       return result;

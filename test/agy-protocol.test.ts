@@ -393,8 +393,8 @@ for (const client of toleranceClients) {
         ]), { model: "agy/gemini-3.8-flash", tools, stream });
         assert.equal(response.status, 200);
         const wire = await response.text();
-        assert.match(wire, /未声明工具/);
-        assert.doesNotMatch(wire, /unknown_tool|忽略参数|lookup\.site__aabbccdd/);
+        assert.match(wire, /未声明的工具/);
+        assert.doesNotMatch(wire, /忽略参数|lookup\.site__aabbccdd/);
         const terminal = stream ? wire.trim().split("\n\n").at(-1)! : wire;
         if (stream) assert.match(terminal, client.streamEnd);
         // Chat 的 [DONE] 和 Anthropic 的 message_stop 紧接在停止原因事件之后。
@@ -404,7 +404,7 @@ for (const client of toleranceClients) {
           assert.match(wire, client.tool);
           assert.match(wire, /"name":"lookup_site"/);
           assert.match(wire, /北京/);
-          assert.match(wire, /前文[\s\S]*未声明工具[\s\S]*后文/);
+          assert.match(wire, /前文[\s\S]*未声明的工具[\s\S]*后文/);
           assert.match(finish, client.usingTool);
         } else {
           assert.doesNotMatch(wire, client.tool);

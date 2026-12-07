@@ -1,4 +1,4 @@
-import { createClientResponse, type ClientOutputResult, type ToolIdentityMap } from "@agent-proxy/llm-bridge";
+import { createClientResponse, createUndeclaredToolContinuationEvents, parseUpstreamEvents, type BridgeStreamEvent, type ClientOutputResult, type ToolIdentityMap } from "@agent-proxy/llm-bridge";
 import { asObject, encoder,parseJsonObject, parseQueueStatus, readFrames, type Json } from "./sse.ts";
 import type { ClientProtocol } from "@agent-proxy/plugin-api";
 
@@ -17,6 +17,14 @@ export interface QoderResponseOptions {
   onComplete?: (response: Record<string, unknown>) => void;
   onChunk?: (chunk: string) => void;
   sanitizeError?: (error: Record<string, unknown>) => Record<string, unknown>;
+  /**
+   * 未声明工具纠错续轮：body 为已发送的 infer 内层体；reinvoke 返回新的 Qoder
+   * 信封响应（由 parse 解信封后按 Chat 事件解析）。缺省保持容错层旧行为。
+   */
+  continuation?: {
+    body: Record<string, unknown>;
+    reinvoke(body: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
+  };
 }
 
 /** 拆开多层 {code,message} JSON 字符串，取最内层信息用于错误分类。 */
@@ -160,16 +168,21 @@ function augmentUsageWithBilling(events: AsyncGenerator<import("@agent-proxy/llm
   })();
 }
 
+/** Qoder 信封响应 → 标准 Chat SSE 响应；billing 共享对象随解包持续更新。 */
+function normalizeQoderUpstream(upstream: Response, billing: Json): { chat: Response; abort: () => void } {
+  if (!upstream.body) throw new Error("Qoder 上游响应缺少 body");
+  const normalized = unwrap(upstream.body, billing);
+  return { chat: new Response(normalized.body, { headers: { "content-type": "text/event-stream" } }), abort: normalized.abort };
+}
+
 export async function translateQoderResponse(
   to: ClientProtocol,
   upstream: Response,
   options: QoderResponseOptions,
 ): Promise<ClientOutputResult["response"]> {
-  if (!upstream.body) throw new Error("Qoder 上游响应缺少 body");
   const billing: Json = {};
-  const normalized = unwrap(upstream.body, billing);
-  const chatUpstream = new Response(normalized.body, { headers: { "content-type": "text/event-stream" } });
-  const result = await createClientResponse(to, chatUpstream, {
+  const normalized = normalizeQoderUpstream(upstream, billing);
+  const result = await createClientResponse(to, normalized.chat, {
     upstreamProtocol: "chat-completions",
     model: options.model,
     stream: options.stream,
@@ -192,7 +205,21 @@ export async function translateQoderResponse(
       return options.sanitizeError ? options.sanitizeError(value) : value;
     },
     toolIdentities: options.tools,
-    transform: (events) => augmentUsageWithBilling(events as AsyncGenerator<import("@agent-proxy/llm-bridge").BridgeStreamEvent>, billing),
+    // 计费增补套在最外层：驱动器合并后的最终 message_end（无论是否发生续轮）
+    // 都补上共享 billing；续轮响应的解包继续写入同一 billing 对象。
+    transform: (events) => augmentUsageWithBilling(
+      options.continuation
+        ? createUndeclaredToolContinuationEvents(events as AsyncGenerator<BridgeStreamEvent>, {
+          body: options.continuation.body,
+          identities: options.tools,
+          protocol: "chat-completions",
+          parse: (response) => parseUpstreamEvents("chat-completions", normalizeQoderUpstream(response, billing).chat, options.model),
+          reinvoke: options.continuation.reinvoke,
+          signal: options.signal ?? new AbortController().signal,
+        })
+        : events as AsyncGenerator<BridgeStreamEvent>,
+      billing,
+    ),
   });
   return result.response;
 }

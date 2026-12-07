@@ -276,6 +276,22 @@ function buildQoderAdapter(config: AgentConfig, dependencies: QoderDependencies 
           model, tools: translated.tools, stream: !mapResult && input.stream === true,
           signal,
           abort: () => { cleanup(); controller.abort(); },
+          // 未声明工具纠错续轮：以已发送 infer 体为基底重走排队恢复层。
+          continuation: {
+            body: translated.body,
+            reinvoke: async (body, retrySignal) => {
+              const retry = await queueInfer.infer(current, {
+                body, modelKey,
+                modelSource: typeof entry.qoder_source === "string" ? entry.qoder_source : "system",
+                modelConfig: qoderModelConfig(entry),
+              }, retrySignal, { keepAlive: armTimeout });
+              if (!retry.ok || !retry.body) {
+                await retry.body?.cancel().catch(() => undefined);
+                throw new QoderTransportError(`Qoder 纠错续轮上游请求失败（HTTP ${retry.status}）；请稍后重试。`, 502);
+              }
+              return retry;
+            },
+          },
           onComplete: (payload) => {
             const status = timedOut ? 504 : cancelled ? 499 : payload.status === "failed" ? 502 : 200;
             finish(status, payload);
