@@ -1,0 +1,96 @@
+packages/codebuddy/src/response.ts
+  s_751b8ac28f0912::t_2402c1c31704f7 1,21-28,51-60
+packages/opencode-zen/src/convert.ts
+  s_751b8ac28f0912::t_98e4068b0c51ba 95
+  s_751b8ac28f0912::t_32dfbb418ba070 52-60
+  s_751b8ac28f0912::t_b9b73445d32a20 7
+  s_751b8ac28f0912::t_6db929e5dc9222 94,96-103
+test/opencode-zen-continuation.test.ts
+  s_751b8ac28f0912::t_95bd86bad6ae56 1-159
+packages/llm-bridge/src/output.ts
+  s_751b8ac28f0912::t_3a97d84859ff3f 450
+packages/agy/src/response.ts
+  s_751b8ac28f0912::t_2168e163895b74 675
+  s_751b8ac28f0912::t_9a8cdecea6bef7 672-674
+  s_751b8ac28f0912::t_8a5e1fdca61d72 676
+  s_d7f470fd51ada7::t_7d760b613da740 1,16-27,37,554,608-611,670-671,679,745-749,753-756,772,844-873,875-877,882-883
+test/llm-bridge-boundaries.test.ts
+  s_751b8ac28f0912::t_e1e1c75c3a21e4 8-9
+  s_d7f470fd51ada7::t_c32260120bdfc3 39
+packages/opencode-zen/src/index.ts
+  s_751b8ac28f0912::t_24197f7f09e62d 1107
+  s_751b8ac28f0912::t_8cfce5b6b53510 625,635-653
+  s_751b8ac28f0912::t_3438f150215c05 788-804,926-942,1061-1077
+  s_751b8ac28f0912::t_b7b2627ab50005 678
+  s_751b8ac28f0912::t_2e268bd214ad08 822
+  s_751b8ac28f0912::t_6814eecabebf3c 837
+  s_751b8ac28f0912::t_3ac613f626ef41 972
+packages/llm-bridge/src/index.ts
+  s_751b8ac28f0912::t_0cce78fe1d1fed 55
+  s_751b8ac28f0912::t_0f68c1b1ee11e3 44,53-54
+packages/qoder/src/index.ts
+  s_751b8ac28f0912::t_ef2c75c843c9c7 279-294
+packages/llm-bridge/src/continuation.ts
+  s_751b8ac28f0912::t_e9be9f590bba51 214-216
+  s_751b8ac28f0912::t_556efd594ba47e 1-213
+docs/histories/2026-11/20261117-1720-undeclared-tool-continuation.md
+  s_751b8ac28f0912::t_516cf1615f0627 1-62
+packages/codebuddy/src/index.ts
+  s_751b8ac28f0912::t_03b3f06290801f 362-367
+  s_751b8ac28f0912::t_dfcb3400ab6808 368-370
+test/llm-bridge-continuation.test.ts
+  s_751b8ac28f0912::t_b59f64c2e76f24 1-78,80-81,84-238
+  s_751b8ac28f0912::t_5db0178241c5ee 79
+  s_751b8ac28f0912::t_aea459508f4392 82-83
+test/codebuddy-gateway.test.ts
+  s_3592dce98034c9::t_fbd22da05224de 132-134
+  s_3592dce98034c9::t_4242fd06d889ba 6,1240-1251,1299
+  s_3592dce98034c9::t_fc17d0cc4a66bb 97-108,116-131,135-142,1281,1284-1286
+  s_3592dce98034c9::t_04055b9db6009e 109-115,1262
+  s_3592dce98034c9::t_a97478301abb61 143
+  s_3592dce98034c9::t_e71eef53b4dffd 1252-1254,1259-1261
+  s_3592dce98034c9::t_8a9a19545e9b2a 1263-1265,1278-1280
+  s_3592dce98034c9::t_ba808a4ec25000 1282-1283
+  s_3592dce98034c9::t_83f614d9dea8d9 1287-1289,1296-1298
+  s_3592dce98034c9::t_eb137ea9c6b608 1300-1302
+docs/exec-plans/active/undeclared-tool-continuation.md
+  s_751b8ac28f0912::t_7c8778c46396d9 1-8,10-43,47-52
+  s_751b8ac28f0912::t_22fdb811a3d1dc 53
+  s_d7f470fd51ada7::t_cf3284adbd69de 9,44-46,54-55
+docs/histories/2026-11/20261117-1115-opencode-zen-tool-signature-429.md
+  s_3592dce98034c9::t_da8e0883758675 1-43
+packages/agy/src/index.ts
+  s_d7f470fd51ada7::t_0f8fb50688bb24 311-319
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "259590c5705a8124906585cc8ecae4cdb60a94ef",
+  "prompts": {},
+  "sessions": {
+    "s_3592dce98034c9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e77f-766d-75c2-a5d3-4f51e4ed4e2a",
+        "model": "codebuddy-cn/hy4flash-free"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    },
+    "s_751b8ac28f0912": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_cebc45c6-4471-4f87-a184-db78116a3663",
+        "model": "GLM-5.3"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    },
+    "s_d7f470fd51ada7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e789-cdfa-7be0-99d3-1c67cdc74da9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    }
+  }
+}
