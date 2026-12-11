@@ -56,6 +56,11 @@ export interface GatewayConfig extends AgentConfig {
    * 审计的可追溯深度；0 表示不限制。
    */
   maxGatewayLogBytes?: number;
+  /**
+   * 上游 WebSocket 握手超时（毫秒，正整数且 >= 1000）；缺省 10000（10s）。
+   * 代理/节点抖动期可适当调大（如 30000），避免慢握手被误判成 426 退避到全量重传 SSE。
+   */
+  wsDialTimeoutMs?: number;
   /** 是否启用 ZCode Responses 入口；缺省开启，显式 false 保持关闭。 */
   zcode?: boolean;
   /** 是否启用 CodeBuddy/WorkBuddy Responses 入口；缺省开启，显式 false 保持关闭。 */
