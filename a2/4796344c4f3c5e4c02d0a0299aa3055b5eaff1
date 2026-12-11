@@ -1,0 +1,40 @@
+apps/gateway/src/realtime.ts
+  s_35a4fb5dff2a9f::t_a9fe6f73c19468 621
+  s_d99a978b5823ea::t_80f7e689cd12df 2-3,447-458,467,551-554,560-569,577-578,585,618-619
+apps/gateway/config.schema.json
+  s_d99a978b5823ea::t_85f38b1e6bcedd 127-132
+apps/gateway/src/cli.ts
+  s_d99a978b5823ea::t_c51059e9f468b1 736
+apps/gateway/src/gateway.ts
+  s_d99a978b5823ea::t_5ffce9a4b9b24d 19,1437-1438,1445-1454,1461-1470,1615,1621,1645,1653,1659,1742,1745,1773,1816
+apps/gateway/src/types.ts
+  s_d99a978b5823ea::t_3008aab6c7f2e3 59-63
+docs/histories/2026-12/20261211-1709-overload-retry-sse-and-ws-dial-timeout.md
+  s_d99a978b5823ea::t_37209690934192 1-49
+test/realtime.test.ts
+  s_d99a978b5823ea::t_1d98f226121bfd 6,13,19,1700-1796,1822-1878
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a24796344c4f3c5e4c02d0a0299aa3055b5eaff1",
+  "prompts": {},
+  "sessions": {
+    "s_35a4fb5dff2a9f": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_39f91b39-6b4c-41e5-bc7e-1aa67a5924e8",
+        "model": "GLM-5.3"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    },
+    "s_d99a978b5823ea": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a263f5-1507-78d3-a537-055da125d93a",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    }
+  }
+}
