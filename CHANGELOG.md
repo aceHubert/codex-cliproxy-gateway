@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.25.1 (2026-12-11)
+
+#### :bug: Bug Fix
+* [#41](https://github.com/aceHubert/codex-cliproxy-gateway/pull/41) fix(gateway): 修复sse过载退避遗漏并支持ws握手超时配置 ([@aceHubert](https://github.com/aceHubert))
+
+#### Committers: 1
+- Hubert X ([@aceHubert](https://github.com/aceHubert))
+
 ## v0.25.0 (2026-12-07)
 
 #### :rocket: New Feature
