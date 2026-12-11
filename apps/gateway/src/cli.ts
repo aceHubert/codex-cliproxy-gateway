@@ -733,6 +733,7 @@ const AUDITED_FIELDS = [
   "debug",
   "maxRequestLogs",
   "maxGatewayLogBytes",
+  "wsDialTimeoutMs",
   "port",
   "upstreamBaseUrl",
   "upstreamType",

@@ -124,6 +124,12 @@
       "type": "integer",
       "minimum": 0
     },
+    "wsDialTimeoutMs": {
+      "description": "上游 WebSocket 握手超时（毫秒）；缺省 10000（10s）。节点抖动导致握手偏慢时可适当调大（如 30000），避免过早回 426 迫使客户端降级到全量重传的 HTTP/SSE。",
+      "type": "integer",
+      "minimum": 1000,
+      "default": 10000
+    },
     "debug": {
       "description": "是否开启调试转储：上游错误时把完整请求体落盘到日志目录（当前覆盖 agy 上游 400 的 agy-debug-400.json，含提示词，仅限本机排查）。与 requestLogging 互相独立；默认关闭。",
       "type": "boolean",

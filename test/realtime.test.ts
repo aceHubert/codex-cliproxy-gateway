@@ -3,17 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { managedCodexServiceToml, managedCodexToml } from "../apps/gateway/src/cli.ts";
+import { gatewayConfigWarnings } from "../apps/gateway/src/config.ts";
 import { createGatewayHandler } from "../apps/gateway/src/gateway-composition.ts";
 import { catalogWithCacheFallback } from "../apps/gateway/src/gateway.ts";
 import { renderLaunchAgent } from "../apps/gateway/src/launchd.ts";
 import { resolvePaths } from "../apps/gateway/src/paths.ts";
 import {
   checkFrameRouting,
+  DEFAULT_UPSTREAM_DIAL_TIMEOUT_MS,
   loadRealtimeProviderMode,
   proxyRealtimeCall,
   realtimeAccessError,
   realtimeWebSocketHandler,
   realtimeWebSocketTarget,
+  resolveUpstreamDialTimeoutMs,
   shortenOverloadRetry,
   shortenOverloadRetryHeaderSeconds,
   shortenOverloadRetrySseBody,
@@ -1694,6 +1697,103 @@ test("shortenOverloadRetrySseBody 逐行改写流内错误并跨 chunk 断行", 
   assert.ok(text.includes('"type":"response.completed","sequence_number":5'));
 });
 
+test("shortenOverloadRetry 与 SSE 流同步改写 response.failed 里的 retry-after", async () => {
+  const data = { url: "wss://upstream/v1/responses", headers: {}, queue: [], queuedBytes: 0 };
+  const failedFrame = JSON.stringify({
+    type: "response.failed",
+    sequence_number: 4,
+    response: {
+      id: "resp_123",
+      status: "failed",
+      error: {
+        type: "service_unavailable_error",
+        code: "server_is_overloaded",
+        message: "Our servers are currently overloaded. Please try again later.",
+        headers: { "retry-after": "328", "retry-after-ms": "328000" },
+      },
+    },
+  });
+  // 328 % 15 = 13，WS 帧和 SSE 流都必须改写 response.error.headers。
+  const shortenedWs = JSON.parse(shortenOverloadRetry(data, failedFrame));
+  assert.equal(shortenedWs.response.error.headers["retry-after"], "13");
+  assert.equal(shortenedWs.response.error.headers["retry-after-ms"], "13000");
+
+  const ssePayload = `event: response.failed\ndata: ${failedFrame}\n\n`;
+  const sseStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(ssePayload));
+      controller.close();
+    },
+  });
+  const shortenedSse = await new Response(shortenOverloadRetrySseBody(sseStream)).text();
+  assert.ok(shortenedSse.includes('"retry-after":"13"'));
+  assert.ok(shortenedSse.includes('"retry-after-ms":"13000"'));
+  assert.equal(shortenedSse.includes('"retry-after":"328"'), false);
+
+  const failedWithoutRetry = JSON.stringify({
+    type: "response.failed",
+    response: { status: "failed", error: { code: "server_error" } },
+  });
+  assert.equal(shortenOverloadRetry(data, failedWithoutRetry), failedWithoutRetry);
+});
+
+test("HTTP SSE 响应缺失 content-type 或为 application/octet-stream 时仍改写过载退避，非 SSE 二进制不误伤", async () => {
+  const sseBody = [
+    'event: error',
+    'data: {"type":"error","sequence_number":3,"error":{"code":"server_is_overloaded","headers":{"retry-after":"331","retry-after-ms":"331000"}}}',
+    '',
+    'event: response.failed',
+    'data: {"type":"response.failed","sequence_number":4,"response":{"status":"failed","error":{"code":"server_is_overloaded","headers":{"retry-after":"331","retry-after-ms":"331000"}}}}',
+    '',
+    '',
+  ].join("\n");
+  const cases: Array<{ contentType: string | null; accept: string | null; stream: boolean; expectShortened: boolean }> = [
+    { contentType: null, accept: "text/event-stream", stream: true, expectShortened: true },
+    { contentType: "application/octet-stream", accept: "text/event-stream", stream: false, expectShortened: true },
+    { contentType: "application/octet-stream", accept: null, stream: false, expectShortened: false },
+  ];
+  const originalFetch = globalThis.fetch;
+  let currentContentType: string | null = null;
+  globalThis.fetch = (async () => {
+    const headers = new Headers();
+    if (currentContentType !== null) headers.set("content-type", currentContentType);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(sseBody));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers });
+  }) as unknown as typeof fetch;
+  try {
+    const handler = createGatewayHandler(config("https://chatgpt.com/backend-api/codex"), "");
+    for (const item of cases) {
+      currentContentType = item.contentType;
+      const headers = new Headers({
+        "content-type": "application/json",
+        authorization: "Bearer test-token",
+      });
+      if (item.accept) headers.set("accept", item.accept);
+      const response = await handler(new Request("http://127.0.0.1:8318/v1/responses", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "gpt-6.1-terra", stream: item.stream, input: "ping" }),
+      }));
+      const text = await response.text();
+      if (item.expectShortened) {
+        assert.equal((text.match(/"retry-after":"10"/g) ?? []).length, 2);
+        assert.equal((text.match(/"retry-after-ms":"10000"/g) ?? []).length, 2);
+        assert.equal(text.includes('"retry-after":"331"'), false);
+      } else {
+        assert.equal((text.match(/"retry-after":"331"/g) ?? []).length, 2);
+        assert.equal(text.includes('"retry-after":"10"'), false);
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 
 test("catalogWithCacheFallback 超时后回退插件本地缓存", async () => {
   // 被测函数只读插件的 getCatalog：其余契约成员用类型断言补齐，不构造完整插件。
@@ -1718,4 +1818,61 @@ test("catalogWithCacheFallback 超时后回退插件本地缓存", async () => {
     () => Promise.resolve({ models: [{ slug: "live" }] }), 50,
   );
   assert.deepEqual(fresh.models.map((model) => model.slug), ["live"]);
+});
+
+test("wsDialTimeoutMs 缺省走 10s，合法配置覆盖且与 config.schema.json 校验一致", () => {
+  assert.equal(DEFAULT_UPSTREAM_DIAL_TIMEOUT_MS, 10_000);
+  assert.equal(resolveUpstreamDialTimeoutMs(undefined), 10_000);
+  assert.equal(resolveUpstreamDialTimeoutMs(30_000), 30_000);
+  assert.equal(resolveUpstreamDialTimeoutMs(1_000), 1_000);
+  assert.equal(resolveUpstreamDialTimeoutMs(999), 10_000);
+  assert.equal(resolveUpstreamDialTimeoutMs(0), 10_000);
+  assert.equal(resolveUpstreamDialTimeoutMs(-5_000), 10_000);
+  assert.equal(resolveUpstreamDialTimeoutMs(12_345.5), 10_000);
+
+  const baseConfig = {
+    host: "127.0.0.1",
+    port: 8320,
+    upstreamBaseUrl: "http://127.0.0.1:8317/v1",
+    configVersion: "0.24.1",
+  };
+  assert.deepEqual(gatewayConfigWarnings({ ...baseConfig, wsDialTimeoutMs: 30_000 }), []);
+  assert.ok(gatewayConfigWarnings({ ...baseConfig, wsDialTimeoutMs: 500 }).some((w) => w.includes("wsDialTimeoutMs")));
+  assert.ok(gatewayConfigWarnings({ ...baseConfig, wsDialTimeoutMs: "30000" }).some((w) => w.includes("wsDialTimeoutMs")));
+});
+
+test("startRealtimeTestGateway 将配置的 wsDialTimeoutMs 生效到上游 WS 握手超时", async (context) => {
+  const logHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-ws-dial-timeout-"));
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request, server) {
+      await Bun.sleep(1_500);
+      if (server.upgrade(request)) return;
+      return new Response("upgrade failed", { status: 400 });
+    },
+    websocket: { message() {} },
+  });
+  const gateway = startRealtimeTestGateway(
+    context,
+    {
+      ...config("https://chatgpt.com/backend-api/codex"),
+      upstreamBaseUrl: `${upstream.url}v1`,
+      wsDialTimeoutMs: 1_000,
+    },
+    logHome,
+  );
+  try {
+    const started = Date.now();
+    const head = await rawUpgradeRequest(new URL("/v1/responses", gateway.url), {
+      "x-codex-routing-hint": "model=cliproxy/gpt-5.6-luna",
+    });
+    const elapsed = Date.now() - started;
+    assert.match(head, /^HTTP\/1\.1 426/);
+    assert.ok(elapsed >= 900 && elapsed < 1_450, `expected timeout near 1000ms, got ${elapsed}ms`);
+  } finally {
+    gateway.stop(true);
+    upstream.stop(true);
+    fs.rmSync(logHome, { recursive: true, force: true });
+  }
 });
