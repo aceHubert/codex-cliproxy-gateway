@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.25.2 (2026-12-15)
+
+#### :bug: Bug Fix
+* `codebuddy`
+  * [#42](https://github.com/aceHubert/codex-cliproxy-gateway/pull/42) fix(codebuddy): 同地域同名模型优先展示 WorkBuddy ([@aceHubert](https://github.com/aceHubert))
+
+#### Committers: 1
+- Hubert X ([@aceHubert](https://github.com/aceHubert))
+
 ## v0.25.1 (2026-12-11)
 
 #### :bug: Bug Fix
