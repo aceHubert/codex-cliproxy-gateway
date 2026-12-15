@@ -128,7 +128,7 @@ test("CodeBuddy plugin 三个目录出口统一去重，refresh/reload 保留各
     },
   });
   try {
-    const expected = ["codebuddy-intl/hy4flash-free", "codebuddy-intl/hy4flash"];
+    const expected = ["workbuddy-intl/hy4flash-free", "workbuddy-intl/hy4flash"];
     assert.deepEqual((await plugin.refreshCatalog()).models.map((model) => model.slug), expected);
     assert.equal(fetched, 2, "cli/work 两族各显式刷新一次上游");
     assert.deepEqual((await plugin.getCatalog()).models.map((model) => model.slug), expected);
@@ -268,7 +268,7 @@ async function fixture(run: (context: FixtureContext) => Promise<void>): Promise
     const models = await handler(new Request("http://127.0.0.1:8320/v1/models"));
     const catalog = await models.json() as Json;
     // 无 client_version 的请求返回 OpenAI list 形状。
-    assert.ok(catalog.data.some((model: Json) => model.id === "codebuddy-intl/gpt-5.6-luna"), "/v1/models 必须合并 codebuddy 目录");
+    assert.ok(catalog.data.some((model: Json) => model.id === "workbuddy-intl/gpt-5.6-luna"), "/v1/models 必须合并 codebuddy 目录");
   };
   try {
     await run({
@@ -412,9 +412,9 @@ test("workbuddy-intl/ 前缀路由到 WorkBuddy 端点", async () => {
     const handler = create({ profile: "intl-work" });
     const models = await handler(new Request("http://127.0.0.1:8320/v1/models"));
     const catalog = await models.json() as Json;
-    // 两族同裸 ID 时展示层只保留 cli 条目（去重规则），work 族重名条目不重复展示。
-    assert.ok(catalog.data.some((model: Json) => model.id === "codebuddy-intl/gpt-5.6-luna"), "同裸 ID 保留 cli 族条目");
-    assert.ok(!catalog.data.some((model: Json) => model.id === "workbuddy-intl/gpt-5.6-luna"), "work 族重名条目被去重");
+    // 两族同裸 ID 时展示层只保留 work 条目（去重规则），cli 族重名条目不重复展示。
+    assert.ok(catalog.data.some((model: Json) => model.id === "workbuddy-intl/gpt-5.6-luna"), "同裸 ID 保留 work 族条目");
+    assert.ok(!catalog.data.some((model: Json) => model.id === "codebuddy-intl/gpt-5.6-luna"), "cli 族重名条目被去重");
     assert.ok(!catalog.data.some((model: Json) => model.id === "workbuddy-intl/default-model"), "档位模型被目录过滤");
     // 去重只影响展示：workbuddy-intl/ 前缀仍按产品路由到 WorkBuddy 端点。
     const response = await handler(request("workbuddy-intl/gpt-5.6-luna", { stream: false }));
@@ -568,7 +568,7 @@ test("CodeBuddy auto 同时展示双地域同名模型，并按各自地域成�
     const catalog = await response.json() as Json;
     assert.deepEqual(
       catalog.data.filter((model: Json) => /^(codebuddy|workbuddy)-(cn|intl)\//.test(model.id)).map((model: Json) => model.id).sort(),
-      ["codebuddy-cn/gpt-5.6-luna", "codebuddy-intl/gpt-5.6-luna"],
+      ["workbuddy-cn/gpt-5.6-luna", "workbuddy-intl/gpt-5.6-luna"],
       "同地域的产品重名仍去重，不同地域的同名模型必须各自保留",
     );
     assert.equal(catalogFetches.length, 4, "两个地域的 cli/work 产品目录各拉一次");
@@ -601,7 +601,7 @@ test("CodeBuddy 单地域目录请求失败仍展示并服务另一地域", asyn
     const catalog = await response.json() as Json;
     assert.deepEqual(
       catalog.data.filter((model: Json) => /^(codebuddy|workbuddy)-(cn|intl)\//.test(model.id)).map((model: Json) => model.id),
-      ["codebuddy-intl/gpt-5.6-luna"],
+      ["workbuddy-intl/gpt-5.6-luna"],
     );
     assert.equal(catalogUrls.length, 4, "单地域失败不应中断其他地域与产品的目录拉取");
     const result = await handler(request("codebuddy-intl/gpt-5.6-luna", { stream: false }));
@@ -628,7 +628,7 @@ test("CodeBuddy 账号锁定只作用于所选地域：同账号双地域登录�
         const catalog = await response.json() as Json;
         assert.deepEqual(
           catalog.data.filter((model: Json) => /^(codebuddy|workbuddy)-(cn|intl)\//.test(model.id)).map((model: Json) => model.id),
-          ["codebuddy-cn/gpt-5.6-luna", "codebuddy-intl/gpt-5.6-luna"],
+          ["workbuddy-cn/gpt-5.6-luna", "workbuddy-intl/gpt-5.6-luna"],
           "锁定地域固定使用所选账号，未涉及的地域按 auto 照常可选",
         );
         assert.equal(catalogFetches.length, 4, "锁定地域按同地域产品回退拉取 cli/work 目录，另一地域 auto 各拉一次");
@@ -879,9 +879,10 @@ test("upstream-only 模式下 CodeBuddy 消费静态目录并拦截插件请求"
     assert.ok(JSON.stringify(catalog).includes("codebuddy-intl/"), "插件目录不受 default 模式影响");
     assert.deepEqual(catalog.data.map((model: Json) => model.id), ["test-cpa", "codebuddy-intl/gpt-5.6-luna"]);
     await handler.modelsReady();
+    // 静态快照仍是旧命令发布的 cli 条目；modelsReady 按当前去重规则重新发布（work 族胜出）。
     const published = JSON.parse(fs.readFileSync(path.join(directory, "codex-catalog.json"), "utf8")) as Json;
     assert.deepEqual(published.models.map((model: Json) => model.slug),
-      ["test-cpa", "codebuddy-intl/gpt-5.6-luna"]);
+      ["test-cpa", "workbuddy-intl/gpt-5.6-luna"]);
     const response = await handler(request("codebuddy-intl/gpt-5.6-luna", { stream: false }));
     assert.equal(response.status, 200);
     assert.equal(fetched, 2, "两个产品各刷新一次，启动与目录查询复用同一轮刷新");
@@ -1386,8 +1387,9 @@ test("目录条目不再注入官方 CLI 主提示词，cli/work 共用 Codex �
   await fixture(async ({ create }) => {
     const cli = create({ profile: "intl-cli" });
     const cliCatalog = await (await cli(new Request("http://127.0.0.1:8320/v1/models?client_version=1.0.0"))).json() as Json;
-    const cliEntries = (cliCatalog.models as Json[]).filter((entry) => String(entry.slug).startsWith("codebuddy-"));
-    assert.ok(cliEntries.length > 0, "cli profile 必须产出 codebuddy 目录");
+    // 两族同裸 ID 时 work 族胜出，cli profile 下透出的也是 workbuddy- 前缀条目。
+    const cliEntries = (cliCatalog.models as Json[]).filter((entry) => /^(codebuddy|workbuddy)-/.test(String(entry.slug)));
+    assert.ok(cliEntries.length > 0, "cli profile 必须产出 CodeBuddy 家族目录");
     // 目录不再改写提示词：条目保持基线基底，官方 CLI 主提示词由请求转换层整体
     // 注入（见 codebuddy-request 测试），客户端渲染的基底内容在上游被替换。
     assert.ok(cliEntries.every((entry) => entry.base_instructions !== CODEBUDDY_AGENT_SYSTEM_PROMPT), "目录不再携带 CodeBuddy 官方提示词");
@@ -1395,7 +1397,7 @@ test("目录条目不再注入官方 CLI 主提示词，cli/work 共用 Codex �
       "instructions_template 保持基底不改写");
     const work = create({ profile: "intl-work" });
     const workCatalog = await (await work(new Request("http://127.0.0.1:8320/v1/models?client_version=1.0.0"))).json() as Json;
-    // 同裸 ID 的 workbuddy 条目会在合并去重时被 cli 顶掉，能透出的条目同样保持基底。
+    // 同裸 ID 的 cli 条目会在合并去重时被 work 顶掉，能透出的条目同样保持基底。
     const family = (workCatalog.models as Json[]).filter((entry) => /^(codebuddy|workbuddy)-/.test(String(entry.slug)));
     assert.ok(family.length > 0, "work profile 必须产出 CodeBuddy 家族目录");
     for (const entry of family) {

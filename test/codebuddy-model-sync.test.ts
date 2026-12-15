@@ -10,11 +10,11 @@ import type { CodebuddyDependencies } from "@agent-proxy/codebuddy";
 import type { GatewayConfig } from "../apps/gateway/src/types.ts";
 
 const TIMEOUT = { timeout: 60_000 };
-// 目录出口按「同地域 + 裸 ID」合并 cli/work 两族的同名模型（cli 族胜出），两地各留一条；
+// 目录出口按「同地域 + 裸 ID」合并 cli/work 两族的同名模型（work 族胜出），两地各留一条；
 // 两族各自的 profile 缓存仍完整保存同名模型，由各用例里的缓存断言守住。
 const DEDUPED_REGION_SLUGS = [
-  "codebuddy-cn/shared-model",
-  "codebuddy-intl/shared-model",
+  "workbuddy-cn/shared-model",
+  "workbuddy-intl/shared-model",
 ];
 
 function loginInfo(domain: string, lastRefreshTime: number) {
@@ -122,8 +122,8 @@ test("模型同步仅存在国内 info 登录时不生成或请求国际目录",
       refresh: true, cacheDirectory: fixture.cacheDirectory,
     });
     assert.deepEqual(result.failures, []);
-    // 同地域两族的同名模型在目录出口合并，cli 族胜出；国内两个产品接口各请求一次，国际一次都没请求。
-    assert.deepEqual(result.entries.map((entry) => entry.slug).sort(), ["codebuddy-cn/shared-model"]);
+    // 同地域两族的同名模型在目录出口合并，work 族胜出；国内两个产品接口各请求一次，国际一次都没请求。
+    assert.deepEqual(result.entries.map((entry) => entry.slug).sort(), ["workbuddy-cn/shared-model"]);
     assert.equal(fixture.requested.length, 2);
   } finally {
     fs.rmSync(fixture.directory, { recursive: true, force: true });

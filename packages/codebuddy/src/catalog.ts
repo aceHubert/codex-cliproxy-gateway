@@ -320,11 +320,11 @@ export function projectCodebuddyCatalog(catalog: ModelCatalog, profile: Codebudd
 }
 
 /**
- * 条目排序值：cli 族优先于 work 族，其后按倍率升序。倍率缺失或格式异常排最后——
+ * 条目排序值：work 族优先于 cli 族，其后按倍率升序。倍率缺失或格式异常排最后——
  * 拿不到倍率时无法证明它更便宜，宁可让已知更便宜的条目胜出。
  */
 function codebuddyRank(model: ModelEntry): [number, number] {
-  const family = codebuddyModelProduct(model.slug) === "work" ? 1 : 0;
+  const family = codebuddyModelProduct(model.slug) === "work" ? 0 : 1;
   const multiplier = creditsMultiplier(model.credits);
   // 免费即 x0，倍率升序天然把它排在最前，无需单独判定。
   return [family, multiplier === undefined ? Number.POSITIVE_INFINITY : Number(multiplier)];
@@ -340,7 +340,7 @@ function preferCodebuddyEntry(candidate: ModelEntry, current: ModelEntry): boole
 /**
  * 同地域两个前缀族的同名模型去重：cli 族与 work 族经同地域回退共用一份登录时，两边会拉到
  * 同一批上游模型（slug 前缀不同、裸 ID 相同），Codex 选择框将出现重名条目。此处按
- * 裸 ID 合并，保留「cli 优先 → 倍率低优先（免费即 x0 最前）」的那一条；只出现在单侧
+ * 裸 ID 合并，保留「work 优先 → 倍率低优先（免费即 x0 最前）」的那一条；只出现在单侧
  * 的模型（如 work 独有的 `hy4-preview-f`）原样保留，非本族条目不参与去重。
  */
 export function dedupeCodebuddyCatalog(catalog: ModelCatalog): ModelCatalog {
@@ -366,9 +366,9 @@ export function dedupeCodebuddyCatalog(catalog: ModelCatalog): ModelCatalog {
 
 /**
  * 启用 CodeBuddy 时保留两个顶层命名空间，防止上游同名条目与 CodeBuddy 目录冲突。
- * 两个前缀族的同名模型在此去重（cli 优先 → 免费/低倍率优先）：回退共用登录时两族
+ * 两个前缀族的同名模型在此去重（work 优先 → 免费/低倍率优先）：回退共用登录时两族
  * 内容高度重合，不去重会在 Codex 选择框出现同名条目。去重只作用于本函数产出的
- * 展示目录，适配器内部仍保留完整 slug 集合做 serves 校验，被隐藏的 work 条目仍可请求。
+ * 展示目录，适配器内部仍保留完整 slug 集合做 serves 校验，被隐藏的 cli 条目仍可请求。
  */
 export function mergeCodebuddyCatalog(base: ModelCatalog, codebuddy: ModelCatalog): ModelCatalog {
   const models = base.models.filter((model) => !isCodebuddyModel(model.slug));
