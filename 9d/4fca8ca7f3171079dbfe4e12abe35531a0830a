@@ -1,0 +1,46 @@
+test/codebuddy-catalog.test.ts
+  s_1179d49310f2ee::t_25a89fb084e081 354,358,374,385-386,394,406
+test/codebuddy-gateway.test.ts
+  s_1179d49310f2ee::t_e9d95872a929e2 415-417
+  s_1179d49310f2ee::t_911b407246d1ab 1400
+  s_1179d49310f2ee::t_7e9cad40c6dd18 571
+  s_1179d49310f2ee::t_6b003976be11aa 271
+  s_1179d49310f2ee::t_7409ccd47ae56a 882,885
+  s_1179d49310f2ee::t_89db4f14acddd3 631
+  s_1179d49310f2ee::t_71efa31b8b91f6 1390-1392
+  s_1179d49310f2ee::t_a8dc97623247f9 604
+  s_1179d49310f2ee::t_597fdb34947023 131
+test/codebuddy-model-sync.test.ts
+  s_1179d49310f2ee::t_a9bb9efa11b391 13,16-17
+  s_1179d49310f2ee::t_255252ec2d56a4 125-126
+docs/histories/2026-12/20261215-1550-prefer-workbuddy-catalog.md
+  s_fc2cb1d7cc5bfc::t_4818bfd471fb8d 1-41
+packages/codebuddy/src/catalog.ts
+  s_1179d49310f2ee::t_115d138e896c90 369,371
+  s_1179d49310f2ee::t_04e51d43bebeee 323,327
+  s_1179d49310f2ee::t_161797ba4065a5 343
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9d4fca8ca7f3171079dbfe4e12abe35531a0830a",
+  "prompts": {},
+  "sessions": {
+    "s_1179d49310f2ee": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_69be0724-f594-46e2-bc84-6d6101681698",
+        "model": "codebuddy-cn/minimax-m4"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    },
+    "s_fc2cb1d7cc5bfc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a277db-1af6-74a2-915c-3b610ae22716",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    }
+  }
+}
