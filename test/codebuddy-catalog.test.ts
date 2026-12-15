@@ -351,11 +351,11 @@ test("mergeCodebuddyCatalog 剥离上游同名前缀并按优先级追加", () =
   assert.deepEqual(merged.models.slice(1).map((model) => model.priority), [103, 104]);
 });
 
-test("dedupeCodebuddyCatalog 按裸 ID 合并两族：cli 优先，其次免费与低倍率", () => {
+test("dedupeCodebuddyCatalog 按裸 ID 合并两族：work 优先，其次免费与低倍率", () => {
   const entry = (slug: string, credits?: string) => ({ slug, ...(credits === undefined ? {} : { credits }) });
   const deduped = dedupeCodebuddyCatalog({
     models: [
-      // 同裸 ID：work 更便宜也应让位给 cli（产品优先于倍率）。
+      // 同裸 ID：cli 更便宜也应让位给 work（产品优先于倍率）。
       entry("workbuddy-intl/luna", "x0.1 credits"),
       entry("codebuddy-intl/luna", "x0.14 credits"),
       // cli 内部：倍率低者胜出，x0（free）天然排最前。
@@ -371,7 +371,7 @@ test("dedupeCodebuddyCatalog 按裸 ID 合并两族：cli 优先，其次免费�
   });
   assert.deepEqual(
     deduped.models.map((model) => model.slug),
-    ["codebuddy-intl/luna", "codebuddy-intl/flash", "codebuddy-intl/sol", "workbuddy-intl/hy4-preview-f", "native-model"],
+    ["workbuddy-intl/luna", "workbuddy-intl/flash", "workbuddy-intl/sol", "workbuddy-intl/hy4-preview-f", "native-model"],
   );
 });
 
@@ -382,8 +382,8 @@ test("dedupeCodebuddyCatalog 同名免费条目胜过付费条目", () => {
       { slug: "workbuddy-intl/hy3", credits: "x0 credits" },
     ],
   });
-  // 免费属 work 族，但 cli 优先于 work——产品优先规则下 cli 仍胜出。
-  assert.deepEqual(deduped.models.map((model) => model.slug), ["codebuddy-intl/hy3"]);
+  // 产品优先规则下 work 胜出，倍率只在同族内比较。
+  assert.deepEqual(deduped.models.map((model) => model.slug), ["workbuddy-intl/hy3"]);
   const freeCli = dedupeCodebuddyCatalog({
     models: [
       { slug: "codebuddy-intl/hy3", credits: "x0.5 credits" },
@@ -391,7 +391,7 @@ test("dedupeCodebuddyCatalog 同名免费条目胜过付费条目", () => {
       { slug: "workbuddy-intl/hy4", credits: "x0.2 credits" },
     ],
   });
-  assert.deepEqual(freeCli.models.map((model) => model.slug), ["codebuddy-intl/hy3", "codebuddy-intl/hy4"]);
+  assert.deepEqual(freeCli.models.map((model) => model.slug), ["codebuddy-intl/hy3", "workbuddy-intl/hy4"]);
 });
 
 test("dedupeCodebuddyCatalog 跨地域同名模型各自保留，仅在同地域内按产品去重", () => {
@@ -403,7 +403,7 @@ test("dedupeCodebuddyCatalog 跨地域同名模型各自保留，仅在同地域
       { slug: "workbuddy-intl/shared", credits: "x0 credits" },
     ],
   });
-  assert.deepEqual(deduped.models.map((model) => model.slug).sort(), ["codebuddy-cn/shared", "codebuddy-intl/shared"]);
+  assert.deepEqual(deduped.models.map((model) => model.slug).sort(), ["workbuddy-cn/shared", "workbuddy-intl/shared"]);
 });
 
 test("目录存储：指纹与 TTL 命中不拉取，key 变化或内容被改即重建", async () => {
