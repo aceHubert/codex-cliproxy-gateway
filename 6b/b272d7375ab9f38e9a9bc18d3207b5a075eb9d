@@ -1,0 +1,42 @@
+test/opencode-zen-catalog.test.ts
+  s_fc2cb1d7cc5bfc::t_dc1c32b9d10bcf 114,307-309,319-320,322-333,335-336,338,342,347-351,521
+  s_fc2cb1d7cc5bfc::t_a571adc71796fd 615-616,657-663
+  s_fc2cb1d7cc5bfc::t_0304b1e7268943 310-318,321,334,337,339-341,343-346
+test/opencode-zen-gateway.test.ts
+  s_fc2cb1d7cc5bfc::t_36cf115f223839 86,327,331
+docs/exec-plans/completed/opencode-zen-catalog-description.md
+  s_7c983171f2ec89::t_05234a6f95a8b3 1-30
+packages/opencode-zen/src/catalog.ts
+  s_fc2cb1d7cc5bfc::t_8b6cd5075d6d3e 9,64-68,73-74,77-78,83,85,87-91,103,362,388,423,454,460-462,466-467,502,509,581,585-586
+  s_fc2cb1d7cc5bfc::t_390fa0e972f3ae 69-72,84,113,463-465
+docs/fingerprint-data.md
+  s_7c983171f2ec89::t_8da725f5c09ec7 288-294,296-297
+  s_7c983171f2ec89::t_8d28f108bc096c 298,320
+docs/histories/2026-12/20261216-0956-opencode-zen-description.md
+  s_fc2cb1d7cc5bfc::t_7d6e8cc189e702 1-18,21-25,27,31-33,36-40,43-45
+  s_7c983171f2ec89::t_5209c840212b0a 19-20,26,28-30,34-35,41-42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6bb272d7375ab9f38e9a9bc18d3207b5a075eb9d",
+  "prompts": {},
+  "sessions": {
+    "s_7c983171f2ec89": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ba65-60f3-79b0-82de-f2925a9c806a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    },
+    "s_fc2cb1d7cc5bfc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a277db-1af6-74a2-915c-3b610ae22716",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert hubert@lejian.com <hubert@lejian.com>"
+    }
+  }
+}
