@@ -83,7 +83,7 @@ async function fixture(
           const target = String(url);
           if (target.endsWith("/inference/v1/models")) {
             return Response.json({ object: "list", data: [
-              { id: "nemotron-3.5-lightning-free" },
+              { id: "nemotron-3.5-lightning-free", description: "官方模型说明，支持工具调用。" },
               { id: "exo-free" },
               { id: "claude-opus-5" },
             ] });
@@ -324,9 +324,11 @@ test("zen 动态目录合并进 OpenAI 与 Codex 模型列表，前缀格式统�
     const entry = models.find((item) => item.slug === MODEL);
     assert.ok(entry);
     assert.equal(entry.display_name, "OP-ZEN/Nemotron 3.5 Lightning Free");
+    assert.equal(entry.description, "官方模型说明，支持工具调用。");
     const exo = models.find((item) => item.slug === "opencode-zen/exo-free");
     assert.ok(exo);
     assert.equal(exo.display_name, "OP-ZEN/Exo Free");
+    assert.equal(exo.description, "OpenCode Zen 免费模型 Exo Free");
   });
 });
 

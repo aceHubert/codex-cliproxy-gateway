@@ -285,9 +285,17 @@ ultra 与 ultra-zai 子树，并在请求日志及错误正文中遮蔽该凭据
     包含校验，快照 2.1.4 仍收；会话时间段新鲜度窗口实测 ≥24h 放宽；家宽匿名池当晚两次被
     诊断流量打空（~50 分钟自愈），与黑名单同文案易混淆——批量 429 时先用最小健康探针分层
     再定性。
+  - **2026-12-16 不同免费模型的 429 对照记录**。同一时间、同一出口 IP 下，官方 CLI 和网关
+    请求 `deepseek-v4.1-flash-free`、`big-pickle` 均返回 429 `FreeUsageLimitError`，
+    请求 `iceman-free`、`flint-v1.1-free` 均返回 200。排查时应按模型核对结果，
+    单个模型的 429 无法证明整个免费池都已耗尽，也无法据此确定服务端的计量方式。
+    网关将包含 159 个工具、大小约 248 KB 的同一请求发给 `flint-v1.1-free` 得到 200，
+    因此现有样本不支持所有模型统一限制在 177 KB 的假设。此前约 85 次探测后，14 分钟内
+    仍观察到限流。建议优先用官方 CLI 对同一模型做单次对照，避免批量重放影响判断。
   - **目录与端点（双文件缓存）**：store 维护两个磁盘文件——`opencode-zen-metadata.json` 存原始
-    数据（动态 ids + 官方元数据 + 探针裁决；ids 按 10 分钟 TTL 刷新，元数据按 6 小时 TTL
-    刷新，裁决 24 小时），`opencode-zen-catalog.json` 存由上述数据生成的**成品目录**
+    数据（动态 ID 和描述每 10 分钟刷新，官方元数据每 6 小时刷新，探针裁决有效期 24 小时）。
+    同一 ID 采用首个非空的上游描述，缺失时使用「OpenCode Zen 免费模型」加展示名。
+    `opencode-zen-catalog.json` 存由上述数据生成的**成品目录**
     （条目保留 gpt-5.5 基底提示词，2026-10-14 起不再替换）。每次元数据刷新后两个
     文件同步重写；`/v1/models` 只读合并 catalog.json，不在运行时重建条目。转发上游 baseURL
     由元数据 `provider.api` 确认（全 provider 共享一份，与客户端同源），元数据缺失或非
@@ -309,6 +317,7 @@ ultra 与 ultra-zai 子树，并在请求日志及错误正文中遮蔽该凭据
 
 | 日期 | 客户端 | 变更 |
 | --- | --- | --- |
+| 2026-12-16 | opencode-zen | 目录随模型列表更新上游描述。补充不同免费模型的 429 对照记录和单次排查建议。 |
 | 2026-11-17 | opencode-zen | 工具名+参数名指纹门禁发现与适配：实测 ZCode 3.18.0（无旧版 workflow 工具）的 `Read`（大小写不敏感）+ `file_path` 参数、与 `Edit`（大小写不敏感）+ `old_string`/`new_string` 参数会各自单独触发 429 `FreeUsageLimitError`（同负载在 Codex 正常）；OpenCode 官方 `read`（`filePath`）与 `edit`（`oldString`/`newString`）不受影响。`fingerprint.ts` 新增 `OPENCODE_ZEN_BLOCKED_TOOL_SIGNATURES` 在 `breakOpencodeZenBlockedToolNamePairs` 内对命中工具追加 `_z` 后缀（冲突追加 `_2`…）并同步改写历史消息中的调用名，响应侧通过 `ToolIdentityMap` 还原；ZCode 完整 153 工具原请求真机 200 复验 |
 | 2026-11-13 | agy | UA 更新为官方目录请求实测的 1.5.7 / 1019769835，恢复 Orchestrator (Argon)；纠正从 Go 编译器构建号推导 AGY changelist 的方法。仅更换 UA 即获得新目录条目，提示词快照保持原值 |
 | 2026-10-09 | 全部 | 初版：四客户端指纹数据拆分到各自模块，source/notes 收敛至本文件 |

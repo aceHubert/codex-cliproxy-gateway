@@ -111,7 +111,7 @@ test("目录条目：slug 带 opencode-zen/ 前缀，display_name 带 OP-ZEN/ �
   assert.equal(entry.prefer_websockets, false);
   assert.deepEqual(entry.input_modalities, ["text"]);
   assert.equal(entry.supports_parallel_tool_calls, true);
-  assert.match(String(entry.description), /按模型端点协议自动转换/);
+  assert.equal(entry.description, "OpenCode Zen 免费模型 Nemotron 3.5 Lightning Free");
 });
 
 test("官方 modalities.input 按模型映射目录图片能力，仅保留客户端支持的输入模态", () => {
@@ -304,6 +304,51 @@ test("目录过滤：cost 免费判定 + deprecated 剔除 + jev 家族代码级
   );
 });
 
+test("目录存储：上游描述随模型列表刷新，离线重载保留原文，缺失或无效时使用展示名兜底", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "zen-description-"));
+  try {
+    const description = "December 14 update of Flash.\nImproved coding.";
+    let data: Array<{ id: string; description?: unknown }> = [
+      { id: "paid", description: "付费模型" },
+      { id: "flash-free" },
+      { id: "flash-free", description: `  ${description}\n` },
+      { id: "flash-free", description: "后续重复值" },
+      { id: "blank-free", description: "  \t " },
+      { id: "invalid-free", description: 123 },
+    ];
+    const store = createOpencodeZenCatalogStore({
+      cacheDirectory: directory,
+      fetchCatalog: async () => ({ data }),
+      fetchMetadata: async () => ({ opencode: { models: {
+        paid: paidMeta(),
+        "flash-free": freeMeta(),
+        "blank-free": freeMeta({ name: "Blank" }),
+        "invalid-free": freeMeta(),
+      } } }),
+    });
+    assert.deepEqual((await store.catalog()).map((entry) => [entry.slug, entry.description]), [
+      ["opencode-zen/flash-free", description],
+      ["opencode-zen/blank-free", "OpenCode Zen 免费模型 Blank"],
+      ["opencode-zen/invalid-free", "OpenCode Zen 免费模型 Invalid Free"],
+    ]);
+    data = [{ id: "flash-free", description: "新版说明" }];
+    await store.refresh();
+    const offline = createOpencodeZenCatalogStore({
+      cacheDirectory: directory, catalogMode: "manual", fetchCatalog: async () => { throw new Error("离线"); },
+    });
+    assert.equal((await offline.reload())[0]!.description, "新版说明");
+    await offline.refresh();
+    assert.equal((await offline.catalog())[0]!.description, "新版说明", "刷新失败保留上次描述");
+    const catalog = JSON.parse(fs.readFileSync(path.join(directory, "opencode-zen-catalog.json"), "utf8"));
+    assert.equal(catalog.models[0].description, "新版说明");
+    data = [{ id: "flash-free" }];
+    await store.refresh();
+    assert.equal((await offline.reload())[0]!.description, "OpenCode Zen 免费模型 Flash Free", "成功刷新时移除旧描述");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("目录存储：动态 id + 元数据属性 + TTL 内不重复拉取 + 失败回退 last-good", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "zen-catalog-"));
   let now = 1_000_000;
@@ -473,6 +518,7 @@ test("目录存储：元数据拉取失败只信 -free 后缀，旧版缓存文�
     });
     const legacyModels = await legacyStore.catalog();
     assert.deepEqual(legacyModels.map((entry) => entry.slug), ["opencode-zen/exo-free"]);
+    assert.equal(legacyModels[0]!.description, "OpenCode Zen 免费模型 Exo Free");
     fs.rmSync(legacy, { recursive: true, force: true });
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
@@ -566,7 +612,8 @@ test("目录存储：强制刷新绕过元数据 TTL（重启即手动更新窗�
   const modelsCacheFile = path.join(directory, "models-cache.json");
   let now = 1_000_000;
   let metadataFetches = 0;
-  const fetchCatalog = async () => ({ data: [{ id: "space-bunny-free" }, { id: "deepseek-v4.1-flash-free" }] });
+  let description = "原始说明";
+  const fetchCatalog = async () => ({ data: [{ id: "space-bunny-free" }, { id: "deepseek-v4.1-flash-free", description }] });
   const fetchMetadata = async () => {
     metadataFetches++;
     return { opencode: { models: metadataFetches === 1
@@ -607,6 +654,13 @@ test("目录存储：强制刷新绕过元数据 TTL（重启即手动更新窗�
     assert.equal(caught.context_window, 200_000);
     assert.equal(metadataFetches, 2, "强制刷新绕过元数据 TTL");
     assert.equal(cacheFetchedAt(), "2000-01-01T00:00:00Z", "成品内容变化同样失效客户端缓存");
+    freshCache();
+    description = "新版说明";
+    now += 61_000;
+    const updated = await store.catalog();
+    assert.equal(updated.find((entry) => entry.slug === caught.slug)?.description, description);
+    assert.equal(metadataFetches, 2, "描述随模型列表刷新，无需重拉元数据");
+    assert.equal(cacheFetchedAt(), "2000-01-01T00:00:00Z", "仅描述变化也要失效客户端缓存");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

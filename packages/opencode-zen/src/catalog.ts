@@ -6,7 +6,7 @@ import { atomicWrite, invalidateModelsCache, type ModelCatalog, type ModelEntry,
 
 
 /**
- * OpenCode Zen 模型目录：`GET /inference/v1/models` 提供当前真实可服务的模型 id，
+ * OpenCode Zen 模型目录：`GET /inference/v1/models` 提供当前可服务的模型 id 和描述，
  * models.opencode.ai 元数据（models.dev 同构）提供每个模型的免费判定（cost）、
  * 显示名、输入模态（modalities.input）、上下文窗口（limit.context）、reasoning effort 档位（reasoning_options）、
  * 生命周期状态（deprecated）与端点协议（provider.npm）。两个源都是实时的——
@@ -61,22 +61,34 @@ function record(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined;
 }
 
-/**
- * 解析 /inference/v1/models 响应（OpenAI list 形状）：校验并去重全部模型 id，保持上游
- * 顺序。该端点不带计费信息，「哪些是免费模型」由元数据 cost 判定（见
- * filterOpencodeZenCatalogIds），这里只做形状清洗。
- */
-export function parseOpencodeZenModelsResponse(value: unknown): string[] {
+interface ZenModelList {
+  ids: string[];
+  descriptions: Record<string, string>;
+}
+
+function modelDescription(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+/** 按上游顺序去重，重复 ID 取首个非空描述。免费判定仍由独立元数据决定。 */
+function parseZenModelList(value: unknown): ZenModelList {
   const data = record(value);
   const list = Array.isArray(data?.data) ? data.data : [];
-  const ids: string[] = [];
+  const ids = new Set<string>();
+  const descriptions: Record<string, string> = Object.create(null);
   for (const item of list) {
     const entry = record(item);
     const id = typeof entry?.id === "string" ? entry.id.trim() : "";
     if (!id || /[\s/\\]/.test(id)) continue;
-    if (!ids.includes(id)) ids.push(id);
+    ids.add(id);
+    const description = modelDescription(entry?.description);
+    if (description) descriptions[id] ??= description;
   }
-  return ids;
+  return { ids: [...ids], descriptions };
+}
+
+export function parseOpencodeZenModelsResponse(value: unknown): string[] {
+  return parseZenModelList(value).ids;
 }
 
 /**
@@ -88,6 +100,7 @@ export function parseOpencodeZenModelsResponse(value: unknown): string[] {
 export function buildOpencodeZenCatalog(
   ids: string[],
   metadata?: Record<string, OpencodeZenModelMetadata>,
+  descriptions?: Record<string, string>,
 ): ModelCatalog {
   const BASE = getCodexBaselineEntry();
   const EFFORT_DESCRIPTIONS = effortDescriptions(BASE);
@@ -97,7 +110,7 @@ export function buildOpencodeZenCatalog(
     const displayName = opencodeZenDisplayName(id, meta?.name);
     model.slug = `${OPENCODE_ZEN_PREFIX}${id}`;
     model.display_name = `${OPENCODE_ZEN_DISPLAY_PREFIX}${displayName}`;
-    model.description = `OpenCode Zen 免费模型 ${displayName}（指纹转发，按模型端点协议自动转换）`;
+    model.description = modelDescription(descriptions?.[id]) ?? `OpenCode Zen 免费模型 ${displayName}`;
     model.priority = index;
     model.prefer_websockets = false;
     delete model.minimal_client_version;
@@ -346,10 +359,8 @@ export interface OpencodeZenCatalogStoreOptions {
   probeTtlMs?: number;
 }
 
-interface CachedCatalog {
+interface CachedCatalog extends ZenModelList {
   fetchedAt: number;
-  /** 动态 ∪ 预置的原始 id 列表（未过滤）。 */
-  ids: string[];
   metadata?: { fetchedAt: number; models: Record<string, OpencodeZenModelMetadata> };
   verdicts?: Record<string, OpencodeZenProbeVerdictEntry>;
   /** 成品条目（保留快照基底的官方 Codex 提示词）：刷新时合成，
@@ -374,7 +385,7 @@ const PROBE_TTL_MS = 24 * 60 * 60 * 1000;
  * 目录存储：内存 + 双磁盘文件、TTL、单飞刷新、失败回退 last-good；完全无缓存时返回空目录。
  * 缓存文件不含任何凭据。
  *
- * - `opencode-zen-metadata.json`：原始数据（ids + 官方元数据 + 探针裁决）。ids 按目录
+ * - `opencode-zen-metadata.json`：原始数据（ids + 描述 + 官方元数据 + 探针裁决）。ids 和描述按目录
  *   TTL（10 分钟）刷新，元数据按 6 小时 TTL 刷新，裁决 24 小时。
  * - `opencode-zen-catalog.json`：由上述数据生成的**成品目录**（提示词保留快照基底），
  *   每次刷新元数据时同步重新生成；`/v1/models` 侧只读
@@ -409,7 +420,7 @@ export function createOpencodeZenCatalogStore(options: OpencodeZenCatalogStoreOp
 
   /** 按当前 ids/元数据/裁决合成成品条目；刷新与 catalog.json 落盘都走这里。 */
   const buildModels = (value: CachedCatalog): ModelEntry[] =>
-    buildOpencodeZenCatalog(visibleIds(value), value.metadata?.models).models;
+    buildOpencodeZenCatalog(visibleIds(value), value.metadata?.models, value.descriptions).models;
 
   /** 解析单模型元数据条目（磁盘读回用）；字段与 parseOpencodeZenMetadataResponse 产出同构。 */
   const parseMetadataEntry = (raw: unknown): OpencodeZenModelMetadata | undefined => {
@@ -440,13 +451,20 @@ export function createOpencodeZenCatalogStore(options: OpencodeZenCatalogStoreOp
     for (const file of [metadataFile, catalogFile]) {
       try {
         const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
-          fetched_at?: unknown; ids?: unknown; content_hash?: unknown;
+          fetched_at?: unknown; ids?: unknown; descriptions?: unknown; content_hash?: unknown;
           metadata?: unknown; probe_verdicts?: unknown;
         };
         if (typeof parsed.fetched_at !== "number" || !Array.isArray(parsed.ids)
           || !parsed.ids.every((id) => typeof id === "string")) continue;
         const ids = parsed.ids as string[];
-        const value: CachedCatalog = { fetchedAt: parsed.fetched_at, ids };
+        // 旧缓存只有 ID，描述在下一次模型列表刷新时补齐。
+        const descriptions: Record<string, string> = Object.create(null);
+        const rawDescriptions = record(parsed.descriptions);
+        for (const id of ids) {
+          const description = modelDescription(rawDescriptions?.[id]);
+          if (description) descriptions[id] = description;
+        }
+        const value: CachedCatalog = { fetchedAt: parsed.fetched_at, ids, descriptions };
         const metadataRaw = record(parsed.metadata);
         if (metadataRaw && typeof metadataRaw.fetched_at === "number") {
           const models = record(metadataRaw.models);
@@ -481,13 +499,14 @@ export function createOpencodeZenCatalogStore(options: OpencodeZenCatalogStoreOp
     }
   }
 
-  /** 原始数据落盘（ids + 元数据 + 裁决）。 */
+  /** 原始数据落盘（ids + 描述 + 元数据 + 裁决）。 */
   function writeMetadataDisk(value: CachedCatalog): void {
     try {
       atomicWrite(metadataFile, `${JSON.stringify({
         fetched_at: value.fetchedAt,
         content_hash: contentDigest(value.ids),
         ids: value.ids,
+        descriptions: value.descriptions,
         ...(value.metadata ? { metadata: { fetched_at: value.metadata.fetchedAt, models: value.metadata.models } } : {}),
         ...(value.verdicts ? { probe_verdicts: value.verdicts } : {}),
       }, null, 2)}\n`);
@@ -559,13 +578,12 @@ export function createOpencodeZenCatalogStore(options: OpencodeZenCatalogStoreOp
     const cooling = !force && retryAt > now();
     if (cooling || !(force || !cached || now() - cached.fetchedAt >= ttlMs)) return;
     try {
-      const dynamicIds = parseOpencodeZenModelsResponse(await options.fetchCatalog());
+      const list = parseZenModelList(await options.fetchCatalog());
       const previous = cached;
       const value: CachedCatalog = {
         fetchedAt: now(),
-        // id 源：动态列表（当前真实可服务）优先；动态为空（拉到了空列表或免费池
-        // 整体轮换）时回退元数据免费集。不再并入任何静态快照。
-        ids: dynamicIds.length > 0 ? dynamicIds : [],
+        // 描述随模型列表一起替换，避免版本说明受元数据的长 TTL 影响。
+        ...list,
         ...(previous?.metadata ? { metadata: previous.metadata } : {}),
         ...(previous?.verdicts ? { verdicts: { ...previous.verdicts } } : {}),
       };
